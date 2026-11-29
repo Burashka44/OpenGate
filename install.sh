@@ -21,7 +21,10 @@ fi
 set -e
 
 INSTALL_DIR="/opt/OpenGate"
-REPO_URL="https://github.com/Burashka44/OpenGate.git"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Репозиторий: env REPO_URL → origin клона, из которого запущен скрипт (форк) → upstream
+REPO_URL="${REPO_URL:-$(git -C "$SCRIPT_DIR" remote get-url origin 2>/dev/null || true)}"
+REPO_URL="${REPO_URL:-https://github.com/Burashka44/OpenGate.git}"
 # Приватный HTTPS-репозиторий: export GITHUB_TOKEN=ghp_... перед install/update
 # (или используйте SSH URL: git@github.com:ORG/OpenGate.git + ключ на сервере)
 RUN_USER="opengate"
@@ -210,6 +213,11 @@ install_system_deps() {
 
     print_ok "Системные пакеты обновлены"
     print_ok "python3, venv, pip, git, curl, sqlite3 установлены"
+
+    if ! python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)'; then
+        print_err "Нужен Python 3.10+, найден: $(python3 -V 2>&1). Используйте Ubuntu 22.04+ / Debian 12+ или Docker."
+        exit 1
+    fi
 }
 
 # Создание виртуального окружения и установка зависимостей
@@ -274,8 +282,16 @@ start_service() {
 do_install() {
     print_header "🚀 Установка OpenGate"
 
+    # Скрипт запущен из уже склонированного $INSTALL_DIR (как в README) —
+    # ставим на месте, без удаления и повторного clone.
+    IN_PLACE=0
+    if [ "$SCRIPT_DIR" = "$INSTALL_DIR" ] && [ -d "$INSTALL_DIR/.git" ]; then
+        IN_PLACE=1
+        print_ok "Установка на месте: $INSTALL_DIR ($REPO_URL)"
+    fi
+
     # Проверяем, не установлен ли уже
-    if [ -d "$INSTALL_DIR" ] && [ -d "$INSTALL_DIR/.git" ]; then
+    if [ "$IN_PLACE" != "1" ] && [ -d "$INSTALL_DIR" ] && [ -d "$INSTALL_DIR/.git" ]; then
         print_warn "OpenGate уже установлен в $INSTALL_DIR"
         if [ "$AUTO_MODE" = "1" ]; then
             print_warn "Автоматический режим: принудительная переустановка"
@@ -325,22 +341,27 @@ PY
     install_system_deps
     ensure_system_user
 
-    # Клонирование репозитория
-    print_header "Загрузка OpenGate"
-    safe_cd_away_from_install_dir
-    if [ -d "$INSTALL_DIR" ]; then
-        print_err "Каталог $INSTALL_DIR всё ещё существует — удалите вручную: rm -rf $INSTALL_DIR"
-        return 1
+    if [ "$IN_PLACE" = "1" ]; then
+        cd "$INSTALL_DIR" || { print_err "Не удалось перейти в $INSTALL_DIR"; return 1; }
+        normalize_repo_files "$INSTALL_DIR"
+    else
+        # Клонирование репозитория
+        print_header "Загрузка OpenGate"
+        safe_cd_away_from_install_dir
+        if [ -d "$INSTALL_DIR" ]; then
+            print_err "Каталог $INSTALL_DIR всё ещё существует — удалите вручную: rm -rf $INSTALL_DIR"
+            return 1
+        fi
+        if ! git clone "$(resolve_repo_url "$REPO_URL")" "$INSTALL_DIR" -q; then
+            print_err "git clone не удался. Для приватного репо: export GITHUB_TOKEN=... или SSH remote."
+            return 1
+        fi
+        cd "$INSTALL_DIR" || { print_err "Не удалось перейти в $INSTALL_DIR"; return 1; }
+        # origin без токена в .git/config (токен только на момент clone/fetch)
+        git remote set-url origin "$REPO_URL" 2>/dev/null || true
+        normalize_repo_files "$INSTALL_DIR"
+        print_ok "Репозиторий клонирован"
     fi
-    if ! git clone "$(resolve_repo_url "$REPO_URL")" "$INSTALL_DIR" -q; then
-        print_err "git clone не удался. Для приватного репо: export GITHUB_TOKEN=... или SSH remote."
-        return 1
-    fi
-    cd "$INSTALL_DIR" || { print_err "Не удалось перейти в $INSTALL_DIR"; return 1; }
-    # origin без токена в .git/config (токен только на момент clone/fetch)
-    git remote set-url origin "$REPO_URL" 2>/dev/null || true
-    normalize_repo_files "$INSTALL_DIR"
-    print_ok "Репозиторий клонирован"
 
     # Восстановление backup'ов при переустановке
     if [ "$BACKUP_CONFIG" = "1" ] && [ -f "/tmp/opengate_config_backup.py" ]; then
@@ -534,6 +555,12 @@ show_menu() {
 if [ "$EUID" -ne 0 ]; then
     print_err "Скрипт должен быть запущен от root (sudo)"
     exit 1
+fi
+
+# Репозиторий принадлежит $RUN_USER, а скрипт работает от root — без исключения
+# git (>= 2.35.2) откажется работать: "detected dubious ownership".
+if ! git config --global --get-all safe.directory 2>/dev/null | grep -qx "$INSTALL_DIR"; then
+    git config --global --add safe.directory "$INSTALL_DIR" 2>/dev/null || true
 fi
 
 # Проверка на автоматический режим (передан аргумент действия)

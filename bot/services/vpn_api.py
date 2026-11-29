@@ -384,13 +384,16 @@ async def push_key_to_panel(key_id: int, reset_traffic: bool = False) -> bool:
             await client.reset_client_traffic(inbound_id, email)
             logger.info(f'Сброшены счётчики трафика ключа {key_id} на панели')
         
-        # Обновляем ВСЕ данные клиента на панели из нашей БД
+        # Обновляем ВСЕ данные клиента на панели из нашей БД (включая enable:
+        # после продления клиент, отключённый панелью по сроку, снова включается)
+        from database.db_keys import is_key_active, is_traffic_exhausted
         success = await client.update_client_full(
             inbound_id=inbound_id or 0,
             client_uuid=client_uuid,
             email=email,
             expiry_time_ms=expiry_time_ms,
-            total_gb_bytes=traffic_limit
+            total_gb_bytes=traffic_limit,
+            enable=is_key_active(key) and not is_traffic_exhausted(key),
         )
         
         if success:
@@ -440,16 +443,19 @@ def restore_traffic_limit_in_db(key_id: int) -> bool:
     tariff_id = key.get('tariff_id')
     traffic_limit = key.get('traffic_limit', 0) or 0
     
-    if tariff_id:
-        tariff = get_tariff_by_id(tariff_id)
-        if tariff and (tariff.get('traffic_limit_gb', 0) or 0) > 0:
-            traffic_limit = tariff['traffic_limit_gb'] * (1024**3)
+    tariff = get_tariff_by_id(tariff_id) if tariff_id else None
+    if tariff and tariff.get('name') == 'Admin Tariff':
+        # лимит ключей, выданных админом, задаётся вручную
+        tariff = None
+    if tariff:
+        # 0 = безлимитный тариф
+        traffic_limit = (tariff.get('traffic_limit_gb', 0) or 0) * (1024**3)
     
     # Обнуляем traffic_used и пороги уведомлений
     reset_key_traffic_notification(key_id)
     
     # Обновляем traffic_limit (на случай если тариф менялся)
-    if traffic_limit > 0:
+    if tariff or traffic_limit > 0:
         update_key_traffic_limit(key_id, traffic_limit)
     
     logger.info(f'Лимит трафика ключа {key_id} восстановлен в БД: {traffic_limit / 1024**3:.1f} ГБ')
@@ -531,6 +537,8 @@ async def ensure_subscription_keys_on_server(key_id: int) -> Dict[str, int]:
         if not inbounds:
             return stats
 
+        from bot.services.panels.xui import email_matches
+
         # presence: inbound_id -> client_obj
         presence: Dict[int, Dict[str, Any]] = {}
         for inb in inbounds:
@@ -540,7 +548,7 @@ async def ensure_subscription_keys_on_server(key_id: int) -> Dict[str, int]:
             except (json.JSONDecodeError, TypeError):
                 continue
             for cl in settings.get('clients', []):
-                if cl.get('email') == email:
+                if email_matches(cl.get('email', ''), email):
                     presence.setdefault(inb['id'], cl)
 
         mode = get_bot_mode()
@@ -584,9 +592,10 @@ async def ensure_subscription_keys_on_server(key_id: int) -> Dict[str, int]:
 
             active = is_key_active(key) and not is_traffic_exhausted(key)
 
-            # LucX: один клиент панели + attach ко всем inbound (mieru/AWG/Hy2/…).
-            # Обычная 3x: классический addClient в каждый inbound.
-            if panel_type == 'lucx' and hasattr(client, 'ensure_lucx_client'):
+            # LucX и 3x-UI 3.x: один клиент панели + attach ко всем inbound.
+            # 3x-UI 2.x: addClient в каждый inbound (email с inbound-суффиксом).
+            client_centric = panel_type == 'lucx' or await client.uses_client_api()
+            if client_centric and hasattr(client, 'ensure_lucx_client'):
                 inbound_ids = [inb['id'] for inb in inbounds if inb.get('id') is not None]
                 try:
                     res = await client.ensure_lucx_client(
@@ -599,8 +608,9 @@ async def ensure_subscription_keys_on_server(key_id: int) -> Dict[str, int]:
                         tg_id=str(key.get('telegram_id') or ''),
                         limit_ip=1,
                     )
-                    if res.get('created'):
-                        stats['created'] += 1
+                    attached = sum(1 for iid in inbound_ids if iid not in presence)
+                    if attached or res.get('created'):
+                        stats['created'] += max(attached, 1)
                     # presence обновляем по всем inbound — для записи panel_inbound_id
                     for iid in inbound_ids:
                         presence.setdefault(iid, {

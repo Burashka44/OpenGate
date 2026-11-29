@@ -588,7 +588,7 @@ async def check_and_notify_updates(bot: Bot) -> None:
         
     try:
         # Проверяем обновления
-        success, commits_behind, log_text, has_blocking, blocking_commit, is_beta_only = check_for_updates()
+        success, commits_behind, log_text, has_blocking, blocking_commit, is_beta_only = await asyncio.to_thread(check_for_updates)
         
         if success and commits_behind > 0:
             if is_beta_only:
@@ -888,12 +888,20 @@ async def sync_traffic_stats(bot: Bot) -> None:
             # Строим словарь email -> агрегированные {total, up, down} по всем inbound
             # В режиме subscription один клиент существует во всех inbound с одним
             # email и subId — агрегация даёт реальный суммарный расход.
+            from bot.services.panels.xui import base_email
             stats_map = {}
+            seen_rows = set()
             for inbound in inbounds:
-                for stats in inbound.get("clientStats", []):
-                    email = stats.get("email")
+                for stats in inbound.get("clientStats") or []:
+                    email = base_email(stats.get("email") or "")
                     if not email:
                         continue
+                    # 3x-UI 3.x / LucX: одна строка трафика повторяется во всех inbound клиента
+                    row_id = stats.get("id")
+                    if row_id is not None:
+                        if row_id in seen_rows:
+                            continue
+                        seen_rows.add(row_id)
                     if email not in stats_map:
                         stats_map[email] = {'total': 0, 'up': 0, 'down': 0}
                     stats_map[email]['up'] += stats.get('up', 0) or 0

@@ -12,6 +12,7 @@ from bot.utils.text import escape_html, safe_edit_or_send
 from bot.states.admin_states import AdminStates
 from bot.keyboards.admin import users_menu_kb, users_list_kb, user_view_kb, user_ban_confirm_kb, key_view_kb, add_key_server_kb, add_key_inbound_kb, add_key_step_kb, add_key_confirm_kb, users_input_cancel_kb, key_action_cancel_kb, back_and_home_kb, home_only_kb
 from bot.services.vpn_api import get_client_from_server_data, VPNAPIError, format_traffic
+from bot.services.alerts import format_payment_amount
 from bot.handlers.admin.users_manage import format_user_display, _show_user_view_edit
 from bot.handlers.admin.users_list import show_users_menu
 
@@ -55,7 +56,7 @@ async def show_key_view(callback: CallbackQuery, state: FSMContext):
     tariff_name = key.get('tariff_name', 'Неизвестный тариф')
     expires_at = key.get('expires_at', '?')
     created_at = key.get('created_at', '?')
-    text = f'🔑 <b>{key_name}</b>\n\n🖥️ Сервер: {server_name}\n📋 Тариф: {tariff_name}\n📅 Создан: {created_at}\n⏰ Истекает: {expires_at}\n'
+    text = f'🔑 <b>{escape_html(key_name)}</b>\n\n🖥️ Сервер: {escape_html(server_name or "")}\n📋 Тариф: {escape_html(tariff_name or "")}\n📅 Создан: {created_at}\n⏰ Истекает: {expires_at}\n'
     from database.requests import is_key_active, is_traffic_exhausted
     if not is_key_active(key):
         if is_traffic_exhausted(key):
@@ -75,19 +76,7 @@ async def show_key_view(callback: CallbackQuery, state: FSMContext):
         text += '\n💳 <b>История платежей:</b>\n'
         for p in payments_history:
             dt = p['paid_at']
-            amount = ''
-            if p['payment_type'] == 'crypto':
-                usd = p['amount_cents'] / 100
-                usd_str = f'{usd:g}'.replace('.', ',')
-                amount = f'${usd_str}'
-            elif p['payment_type'] == 'stars':
-                amount = f"{p['amount_stars']} ⭐"
-            elif p.get('payment_type') == 'cards':
-                rub = p.get('price_rub') or 0
-                rub_str = f'{rub:g}'.replace('.', ',')
-                amount = f'{rub_str} ₽'
-            else:
-                amount = '?'
+            amount = format_payment_amount(p)
             tariff_safe = escape_html(p['tariff_name'] or 'Неизвестно')
             text += f'• <code>{dt}</code>: {amount} — {tariff_safe}\n'
     else:

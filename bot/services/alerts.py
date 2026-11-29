@@ -25,16 +25,18 @@ async def send_admin_alert(bot: Bot, text: str) -> None:
             logger.warning(f"Алерт не доставлен в {target}: {e}")
 
 
-def _format_amount(order: Dict[str, Any]) -> str:
-    """Человекочитаемая сумма ордера."""
+def format_payment_amount(order: Dict[str, Any]) -> str:
+    """Человекочитаемая сумма ордера (валюта зависит от payment_type)."""
+    from database.db_payments import RUB_AMOUNT_PAYMENT_TYPES
+
     ptype = order.get('payment_type') or '?'
-    if ptype == 'stars' and order.get('amount_stars'):
-        return f"⭐{order['amount_stars']}"
-    if ptype == 'crypto' and order.get('amount_cents'):
-        return f"${order['amount_cents'] / 100:g}"
-    if order.get('amount_cents'):
-        return f"{order['amount_cents'] / 100:g} ₽"
-    return "—"
+    if ptype == 'stars':
+        return f"{order['amount_stars']} ⭐" if order.get('amount_stars') else "—"
+    cents = order.get('amount_cents') or 0
+    if not cents:
+        return "—"
+    value = f"{cents / 100:g}".replace('.', ',')
+    return f"{value} ₽" if ptype in RUB_AMOUNT_PAYMENT_TYPES else f"${value}"
 
 
 async def send_payment_alert(bot: Bot, order: Dict[str, Any]) -> None:
@@ -46,7 +48,7 @@ async def send_payment_alert(bot: Bot, order: Dict[str, Any]) -> None:
         f"💰 <b>Платёж</b> ({purpose})\n"
         f"Ордер: <code>{order.get('order_id', '?')}</code>\n"
         f"Метод: {order.get('payment_type', '?')}\n"
-        f"Сумма: {_format_amount(order)}\n"
+        f"Сумма: {format_payment_amount(order)}\n"
         f"User ID: {order.get('user_id', '?')}"
     )
     await send_admin_alert(bot, text)

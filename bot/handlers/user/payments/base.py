@@ -28,6 +28,17 @@ def _is_cards_via_yookassa_direct() -> bool:
     from database.requests import get_setting
     return get_setting('cards_via_yookassa_direct', '0') == '1'
 
+def _paid_amount_ok(order: dict, currency: str, total_amount: int) -> bool:
+    """Оплаченная в Telegram сумма покрывает сумму ордера (ордер мог измениться после выставления счёта)."""
+    if currency == 'XTR':
+        expected = int(order.get('amount_stars') or 0)
+    elif currency == 'RUB':
+        expected = int(order.get('amount_cents') or 0)
+    else:
+        return False
+    return expected > 0 and int(total_amount or 0) >= expected
+
+
 @router.pre_checkout_query()
 async def pre_checkout_handler(pre_checkout: PreCheckoutQuery):
     """Подтверждение pre-checkout для Telegram Stars / Cards."""
@@ -54,7 +65,48 @@ async def pre_checkout_handler(pre_checkout: PreCheckoutQuery):
             error_message='Этот заказ уже оплачен.',
         )
         return
+    if not _paid_amount_ok(order, pre_checkout.currency, pre_checkout.total_amount):
+        logger.warning(
+            f"pre_checkout: сумма счёта не совпадает с ордером {order_id}: "
+            f"{pre_checkout.total_amount} {pre_checkout.currency}"
+        )
+        await pre_checkout.answer(
+            ok=False,
+            error_message='Счёт устарел. Выберите тариф заново.',
+        )
+        return
     await pre_checkout.answer(ok=True)
+
+
+async def _stop_unexpected_payment(message: Message, payment, order_id: str, text: str) -> None:
+    """Повторная или неверная оплата не выдаёт товар. Звёзды возвращаются."""
+    charge = payment.telegram_payment_charge_id
+    refunded = False
+    if payment.currency == 'XTR' and charge:
+        try:
+            await message.bot.refund_star_payment(
+                user_id=message.from_user.id,
+                telegram_payment_charge_id=charge,
+            )
+            refunded = True
+        except Exception as e:
+            logger.error(f"Возврат звёзд не прошёл, charge={charge}, order={order_id}: {e}")
+    user_text = text + ("\n\n⭐ Звёзды возвращены." if refunded else "\n\nНапишите в поддержку — платёж зафиксирован.")
+    await message.answer(user_text)
+    if refunded:
+        return
+    for admin_id in ADMIN_IDS:
+        try:
+            await message.bot.send_message(
+                admin_id,
+                f"⚠️ {escape_html(text)}\n"
+                f"Ордер <code>{escape_html(order_id)}</code>, user {message.from_user.id}, "
+                f"{payment.total_amount} {escape_html(payment.currency)}, "
+                f"charge <code>{escape_html(charge or '')}</code>.",
+            )
+        except Exception:
+            pass
+
 
 @router.message(F.successful_payment)
 async def successful_payment_handler(message: Message, state: FSMContext):
@@ -76,7 +128,21 @@ async def successful_payment_handler(message: Message, state: FSMContext):
         order_id = payload.split(':')[1]
     else:
         order_id = payload
-    
+
+    from database.requests import find_order_by_order_id, is_order_already_paid
+    order = find_order_by_order_id(order_id)
+    if order and is_order_already_paid(order_id):
+        logger.warning(f"successful_payment: ордер {order_id} уже оплачен, charge={payment.telegram_payment_charge_id}")
+        await _stop_unexpected_payment(message, payment, order_id, "Этот заказ уже оплачен.")
+        return
+    if order and order.get('status') == 'pending' and not _paid_amount_ok(order, currency, payment.total_amount):
+        logger.error(
+            f"successful_payment: оплачено {payment.total_amount} {currency}, ордер {order_id} требует больше; "
+            f"выдача остановлена, charge_id={payment.telegram_payment_charge_id}"
+        )
+        await _stop_unexpected_payment(message, payment, order_id, "Сумма оплаты не совпала с заказом.")
+        return
+
     await complete_payment_flow(
         order_id=order_id,
         message=message,

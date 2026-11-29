@@ -61,6 +61,10 @@ async def on_startup(bot: Bot):
     
     # Применяем миграции БД
     run_migrations()
+
+    # Рассылка, прерванная рестартом, не должна блокировать новые
+    from bot.handlers.admin.broadcast import set_broadcast_in_progress
+    set_broadcast_in_progress(False)
     
     # Информация о боте
     bot_info = await bot.get_me()
@@ -116,6 +120,9 @@ async def main():
     session = SafeParseSession()
     bot = Bot(token=BOT_TOKEN, session=session)
 
+    # settings читаются ниже до on_startup — на свежей БД таблиц ещё нет
+    run_migrations()
+
     # Redis FSM при redis_fsm_url; MemoryStorage — только если не REQUIRE_REDIS_FSM
     storage = MemoryStorage()
     try:
@@ -146,7 +153,9 @@ async def main():
 
     from bot.middlewares.rate_limit import RateLimitMiddleware
     from bot.middlewares.fsm_ttl import FsmTtlMiddleware
+    from bot.middlewares.ban import BanMiddleware
     dp.update.middleware(RateLimitMiddleware())
+    dp.update.middleware(BanMiddleware())
     dp.update.middleware(FsmTtlMiddleware())
     
     # Регистрируем роутеры
@@ -181,6 +190,15 @@ async def main():
         if isinstance(exception, TelegramNetworkError):
             logger.warning(f"⚠️ Нет связи с Telegram API: {exception}")
             return True
+        from database.db_payments import TariffNotPurchasableError
+        if isinstance(exception, TariffNotPurchasableError):
+            logger.warning(f"Покупка отклонена: {exception}")
+            if event.update.callback_query:
+                try:
+                    await event.update.callback_query.answer('❌ Этот тариф недоступен', show_alert=True)
+                except Exception:
+                    pass
+            return True
         logger.error(f"Необработанная ошибка: {exception}", exc_info=True)
         return True
     
@@ -189,7 +207,12 @@ async def main():
     dp.shutdown.register(on_shutdown)
     
     # Удаляем старые обновления и запускаем polling
-    await bot.delete_webhook(drop_pending_updates=True)
+    from aiogram.exceptions import TelegramUnauthorizedError
+    try:
+        await bot.delete_webhook(drop_pending_updates=True)
+    except TelegramUnauthorizedError:
+        await bot.session.close()
+        raise SystemExit("BOT_TOKEN отклонён Telegram (Unauthorized). Проверьте токен у @BotFather.")
     
 
     
@@ -203,11 +226,11 @@ async def main():
     health_tasks = asyncio.create_task(healthcheck_loop(bot))
     # Автопродление с баланса (раз в час, если включено)
     renew_tasks = asyncio.create_task(auto_renew_loop(bot))
+    # Повтор необработанных вебхук-событий из outbox
+    from bot.services.webhook_outbox import outbox_retry_loop
+    outbox_tasks = asyncio.create_task(outbox_retry_loop(bot))
     
     # Встроенный веб-сервер (sub page + вебхуки), если web_enabled=1.
-    # Миграции к этому моменту ещё не применены (on_startup вызывается в
-    # start_polling), поэтому применяем здесь заранее — run_migrations идемпотентен.
-    run_migrations()
     web_runner = await start_web_server(bot)
 
     async def _heartbeat_loop():
@@ -232,6 +255,7 @@ async def main():
         traffic_tasks.cancel()
         health_tasks.cancel()
         renew_tasks.cancel()
+        outbox_tasks.cancel()
         heartbeat_task.cancel()
         await stop_web_server(web_runner)
         await bot.session.close()
@@ -241,5 +265,11 @@ if __name__ == "__main__":
     # Запускаем бота
     try:
         asyncio.run(main())
-    except (KeyboardInterrupt, SystemExit):
+    except KeyboardInterrupt:
         logger.info("Получен сигнал остановки")
+    except SystemExit as e:
+        if isinstance(e.code, str):
+            logger.critical(e.code)
+            sys.exit(1)
+        logger.info("Получен сигнал остановки")
+        raise

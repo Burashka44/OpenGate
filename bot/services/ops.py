@@ -238,7 +238,7 @@ async def retry_unfulfilled_orders(bot: Bot) -> None:
         push_key_to_panel, restore_traffic_limit_in_db, ensure_subscription_keys_on_server,
     )
 
-    from database.requests import get_vpn_key_by_id
+    from database.requests import get_vpn_key_by_id, set_key_tariff
 
     orders = get_unfulfilled_paid_orders(20)
     for order in orders:
@@ -265,6 +265,8 @@ async def retry_unfulfilled_orders(bot: Bot) -> None:
                 consume_user_discount(order['user_id'])
                 if not is_new_draft:
                     try:
+                        if order.get('tariff_id'):
+                            set_key_tariff(key_id, order['tariff_id'])
                         restore_traffic_limit_in_db(key_id)
                         await push_key_to_panel(key_id, reset_traffic=True)
                         await ensure_subscription_keys_on_server(key_id)
@@ -283,6 +285,23 @@ async def retry_unfulfilled_orders(bot: Bot) -> None:
                 update_payment_key_id(order_id, key_id)
                 granted = True
                 consume_user_discount(order['user_id'])
+            if granted:
+                from database.db_payments import claim_balance_to_deduct
+                from database.db_users import deduct_from_balance
+                from bot.services.user_locks import user_locks
+                bal = claim_balance_to_deduct(order_id)
+                if bal > 0:
+                    async with user_locks[order['user_id']]:
+                        if not deduct_from_balance(order['user_id'], bal):
+                            logger.error(
+                                f"retry_unfulfilled: order {order_id} выдан, "
+                                f"balance_to_deduct={bal} не списан"
+                            )
+                            await send_admin_alert(
+                                bot,
+                                f"⚠️ Ордер <code>{order_id}</code> выдан, "
+                                f"но {bal / 100:g} ₽ с баланса не списались.",
+                            )
             logger.info(f"retry_unfulfilled: order {order_id} fulfilled key={key_id}")
             await send_admin_alert(
                 bot,

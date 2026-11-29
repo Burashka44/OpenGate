@@ -33,6 +33,7 @@ from bot.keyboards.admin import (
 logger = logging.getLogger(__name__)
 
 from bot.utils.text import safe_edit_or_send
+from bot.utils.message_ref import message_ref, message_from_ref
 
 router = Router()
 
@@ -219,7 +220,7 @@ async def referral_level_percent_start(callback: CallbackQuery, state: FSMContex
     await state.set_state(AdminStates.referral_level_edit)
     await state.update_data(
         editing_level_percent=level_num,
-        editing_level_message=callback.message
+        editing_level_message=message_ref(callback.message)
     )
     
     text = (
@@ -243,7 +244,7 @@ async def referral_level_percent_input(message: Message, state: FSMContext):
     
     data = await state.get_data()
     level_num = data.get('editing_level_percent')
-    editing_message = data.get('editing_level_message')
+    editing_message = message_from_ref(message.bot, data.get('editing_level_message'))
     
     if not level_num:
         return

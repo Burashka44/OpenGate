@@ -48,9 +48,7 @@ async def renew_stars_invoice(callback: CallbackQuery):
         return
     from bot.services.billing import get_discounted_tariff
     tariff = get_discounted_tariff(user_id, tariff)
-    if order_id:
-        update_order_tariff(order_id, tariff_id, payment_type='stars', tariff=tariff)
-    else:
+    if not (order_id and update_order_tariff(order_id, tariff_id, payment_type='stars', tariff=tariff, telegram_id=callback.from_user.id)):
         (_, order_id) = create_pending_order_from_tariff(user_id=user_id, tariff=tariff, payment_type='stars', vpn_key_id=key_id)
     bot_info = await callback.bot.get_me()
     bot_name = bot_info.first_name
@@ -95,9 +93,7 @@ async def pay_stars_invoice(callback: CallbackQuery):
         return
     from bot.services.billing import get_discounted_tariff
     tariff = get_discounted_tariff(user_id, tariff)
-    if order_id:
-        update_order_tariff(order_id, tariff_id, payment_type='stars', tariff=tariff)
-    else:
+    if not (order_id and update_order_tariff(order_id, tariff_id, payment_type='stars', tariff=tariff, telegram_id=callback.from_user.id)):
         (_, order_id) = create_pending_order_from_tariff(user_id=user_id, tariff=tariff, payment_type='stars', vpn_key_id=None)
     try:
         bot_info = await callback.bot.get_me()

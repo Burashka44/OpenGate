@@ -27,6 +27,7 @@ __all__ = [
     'get_user_next_discount',
     'set_user_next_discount',
     'consume_user_discount',
+    'claim_user_discount',
 ]
 
 VALID_PROMO_TYPES = ('days', 'percent', 'balance', 'trial')
@@ -138,6 +139,11 @@ def activate_promo(code: str, user_id: int) -> Tuple[bool, str, Optional[Dict[st
     if not promo or not promo['is_active']:
         return False, "❌ Промокод не найден или отключён.", None
 
+    if promo['promo_type'] == 'days':
+        from database.db_keys import user_has_active_key
+        if not user_has_active_key(user_id):
+            return False, "❌ Промокод на дни продлевает активный ключ, а его нет. Код не списан.", None
+
     conn = get_connection()
     try:
         conn.execute("BEGIN IMMEDIATE")
@@ -218,3 +224,22 @@ def consume_user_discount(user_id: int) -> None:
             "UPDATE users SET next_discount_percent = 0 WHERE id = ?",
             (user_id,)
         )
+
+
+def claim_user_discount(conn, user_id: int) -> bool:
+    """
+    Забирает персональную скидку в уже открытой транзакции.
+    True — скидка была и теперь сгорела (её можно применить к этому ордеру).
+    """
+    row = conn.execute(
+        "SELECT next_discount_percent FROM users WHERE id = ?",
+        (user_id,),
+    ).fetchone()
+    percent = int(row['next_discount_percent'] or 0) if row else 0
+    if percent <= 0:
+        return False
+    cursor = conn.execute(
+        "UPDATE users SET next_discount_percent = 0 WHERE id = ? AND next_discount_percent = ?",
+        (user_id, percent),
+    )
+    return cursor.rowcount > 0

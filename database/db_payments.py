@@ -44,6 +44,7 @@ __all__ = [
     'mark_referral_paid',
     'mark_user_notified',
     'claim_balance_to_deduct',
+    'has_recent_balance_payment',
     'save_provider_invoice_id',
     'find_order_by_provider_invoice_id',
     'create_pending_topup_order',
@@ -406,28 +407,6 @@ def get_daily_payments_stats() -> Dict[str, Any]:
             'pending_count': 0 
         }
 
-def get_key_payments_history(key_id: int) -> List[Dict[str, Any]]:
-    """
-    Получает историю платежей по конкретному ключу.
-    
-    Args:
-        key_id: ID ключа
-    
-    Returns:
-        Список платежей, отсортированный по дате (по убыванию).
-    """
-    with get_db() as conn:
-        cursor = conn.execute("""
-            SELECT 
-                p.id, p.paid_at, p.payment_type, p.amount_cents, p.amount_stars,
-                t.name as tariff_name, t.price_rub
-            FROM payments p
-            LEFT JOIN tariffs t ON p.tariff_id = t.id
-            WHERE p.vpn_key_id = ? AND p.status = 'paid'
-            ORDER BY p.paid_at DESC
-        """, (key_id,))
-        return [dict(row) for row in cursor.fetchall()]
-
 def _int_to_base62(num: int) -> str:
     """
     Конвертирует число в base62 строку.
@@ -469,12 +448,43 @@ def charged_amounts_from_tariff(
     if not tariff:
         return 0, 0, None
     period = tariff.get('duration_days')
+    if payment_type == 'trial':
+        return 0, 0, period
     stars = int(tariff.get('price_stars') or 0)
     if payment_type in RUB_AMOUNT_PAYMENT_TYPES:
         cents = int(round(float(tariff.get('price_rub') or 0) * 100))
     else:
         cents = int(tariff.get('price_cents') or 0)
     return cents, stars, period
+
+
+class TariffNotPurchasableError(ValueError):
+    """Тариф скрыт или не относится к группе продлеваемого ключа."""
+
+
+def _check_tariff_purchasable(tariff: Dict[str, Any], payment_type: Optional[str],
+                              vpn_key_id: Optional[int]) -> None:
+    if payment_type == 'trial' or not tariff.get('id'):
+        return
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT is_active, group_id FROM tariffs WHERE id = ?", (tariff['id'],)
+        ).fetchone()
+        if not row or not row['is_active']:
+            raise TariffNotPurchasableError(f"тариф {tariff['id']} неактивен")
+        if not vpn_key_id:
+            return
+        if conn.execute("SELECT COUNT(*) FROM tariff_groups").fetchone()[0] <= 1:
+            return
+        key_row = conn.execute(
+            "SELECT t.group_id FROM vpn_keys k LEFT JOIN tariffs t ON t.id = k.tariff_id WHERE k.id = ?",
+            (vpn_key_id,),
+        ).fetchone()
+        key_group = key_row['group_id'] if key_row and key_row['group_id'] is not None else 1
+        if (row['group_id'] or 1) != key_group:
+            raise TariffNotPurchasableError(
+                f"тариф {tariff['id']} не из группы ключа {vpn_key_id}"
+            )
 
 
 def create_pending_order_from_tariff(
@@ -489,14 +499,16 @@ def create_pending_order_from_tariff(
 
     Handlers должны передавать результат get_discounted_tariff, а не сырой тариф из БД.
     """
+    _check_tariff_purchasable(tariff, payment_type, vpn_key_id)
     tariff_id = tariff.get('id')
-    amount_cents, amount_stars, period_days = charged_amounts_from_tariff(tariff, payment_type)
-    # Partial balance: в amount_cents пишем оставшуюся к оплате сумму (если доплата).
-    remaining_cents = amount_cents
-    if balance_to_deduct and payment_type in RUB_AMOUNT_PAYMENT_TYPES:
-        remaining_cents = max(0, amount_cents - int(balance_to_deduct))
 
     with get_db() as conn:
+        priced = _apply_order_discount(conn, user_id, tariff)
+        amount_cents, amount_stars, period_days = charged_amounts_from_tariff(priced, payment_type)
+        # Partial balance: в amount_cents пишем оставшуюся к оплате сумму (если доплата).
+        remaining_cents = amount_cents
+        if balance_to_deduct and payment_type in RUB_AMOUNT_PAYMENT_TYPES:
+            remaining_cents = max(0, amount_cents - int(balance_to_deduct))
         cursor = conn.execute("""
             INSERT INTO payments
             (user_id, tariff_id, order_id, payment_type, vpn_key_id,
@@ -638,17 +650,44 @@ def complete_order(order_id: str) -> bool:
             logger.info(f"Order {order_id} завершён (paid)")
         return success
 
+def _apply_order_discount(conn, user_id: int, tariff: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Скидка процентного промокода уходит в один ордер в этой же транзакции.
+    Если её уже забрали — ордер считается по цене тарифа в БД.
+    """
+    if int(tariff.get('discount_percent') or 0) <= 0:
+        return tariff
+    from database.db_promos import claim_user_discount
+    if claim_user_discount(conn, user_id):
+        return tariff
+    row = conn.execute(
+        "SELECT duration_days, price_cents, price_stars, price_rub, traffic_limit_gb FROM tariffs WHERE id = ?",
+        (tariff.get('id'),),
+    ).fetchone()
+    if not row:
+        return tariff
+    full = dict(tariff)
+    full.update(dict(row))
+    full['discount_percent'] = 0
+    logger.info(f"Скидка user {user_id} уже использована, ордер по полной цене тарифа {tariff.get('id')}")
+    return full
+
+
 def update_order_tariff(
     order_id: str,
     tariff_id: int,
     payment_type: Optional[str] = None,
     tariff: Optional[Dict[str, Any]] = None,
     balance_to_deduct: Optional[int] = None,
+    telegram_id: Optional[int] = None,
 ) -> bool:
     """
     Обновляет тариф и суммы в ордере.
 
     Если передан tariff (скидочный) — суммы берутся из него.
+    Меняется только pending-ордер на покупку (не topup), по которому ещё не
+    выставлен счёт у внешнего провайдера; при telegram_id — только свой ордер.
+    Возвращает False, если ордер менять нельзя — вызывающий создаёт новый.
     """
     tariff = tariff or get_tariff_by_id(tariff_id)
     if not tariff:
@@ -656,11 +695,30 @@ def update_order_tariff(
 
     with get_db() as conn:
         row = conn.execute(
-            "SELECT payment_type, balance_to_deduct FROM payments WHERE order_id = ?",
+            """
+            SELECT p.user_id, p.payment_type, p.balance_to_deduct, p.status, p.purpose, p.vpn_key_id,
+                   p.yookassa_payment_id, p.wata_link_id, p.platega_transaction_id,
+                   p.cardlink_bill_id, p.provider_invoice_id, u.telegram_id
+            FROM payments p
+            LEFT JOIN users u ON u.id = p.user_id
+            WHERE p.order_id = ?
+            """,
             (order_id,)
         ).fetchone()
         if not row:
             return False
+        if row['status'] != 'pending' or (row['purpose'] or '') == 'topup':
+            logger.warning(f"update_order_tariff: ордер {order_id} не pending-покупка, изменение отклонено")
+            return False
+        if telegram_id is not None and row['telegram_id'] != telegram_id:
+            logger.warning(f"update_order_tariff: ордер {order_id} чужой (tg={telegram_id}), изменение отклонено")
+            return False
+        if any(row[c] for c in ('yookassa_payment_id', 'wata_link_id', 'platega_transaction_id',
+                                'cardlink_bill_id', 'provider_invoice_id')):
+            logger.info(f"update_order_tariff: по ордеру {order_id} уже выставлен счёт, нужен новый ордер")
+            return False
+        _check_tariff_purchasable(tariff, payment_type or row['payment_type'], row['vpn_key_id'])
+        tariff = _apply_order_discount(conn, row['user_id'], tariff)
         effective_type = payment_type or row['payment_type']
         amount_cents, amount_stars, period_days = charged_amounts_from_tariff(tariff, effective_type)
         bal = int(balance_to_deduct) if balance_to_deduct is not None else int(row['balance_to_deduct'] or 0)
@@ -674,8 +732,10 @@ def update_order_tariff(
                 amount_stars = ?,
                 period_days = ?,
                 payment_type = COALESCE(?, payment_type),
-                balance_to_deduct = ?
-            WHERE order_id = ?
+                balance_to_deduct = ?,
+                provider_invoice_id = COALESCE(NULLIF(provider_invoice_id, ''), 'reserved')
+            WHERE order_id = ? AND status = 'pending'
+              AND (provider_invoice_id IS NULL OR provider_invoice_id = '')
         """, (
             tariff_id,
             amount_cents,
@@ -686,9 +746,11 @@ def update_order_tariff(
             order_id,
         ))
         success = cursor.rowcount > 0
-        if success:
-            logger.info(f"Order {order_id} обновлен на тариф {tariff_id} (тип: {payment_type})")
-        return success
+        if not success:
+            conn.rollback()
+            return False
+        logger.info(f"Order {order_id} обновлен на тариф {tariff_id} (тип: {payment_type})")
+        return True
 
 def update_payment_type(order_id: str, payment_type: str) -> bool:
     """
@@ -840,6 +902,22 @@ def claim_balance_to_deduct(order_id: str) -> int:
         if cursor.rowcount > 0:
             return bal
         return 0
+
+
+def has_recent_balance_payment(user_id: int, tariff_id: int, vpn_key_id: Optional[int], seconds: int = 20) -> bool:
+    """Та же покупка с баланса только что прошла — защита от двойного нажатия."""
+    with get_db() as conn:
+        row = conn.execute(
+            """
+            SELECT 1 FROM payments
+            WHERE user_id = ? AND tariff_id = ? AND payment_type = 'balance' AND status = 'paid'
+              AND ((? IS NULL AND vpn_key_id IS NULL) OR vpn_key_id = ?)
+              AND paid_at > datetime('now', ?)
+            LIMIT 1
+            """,
+            (user_id, tariff_id, vpn_key_id, vpn_key_id, f"-{int(seconds)} seconds"),
+        ).fetchone()
+        return row is not None
 
 
 def save_provider_invoice_id(order_id: str, invoice_id: str) -> bool:

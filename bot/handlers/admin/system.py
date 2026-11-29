@@ -19,7 +19,8 @@ from bot.utils.git_utils import (
     get_current_commit,
     get_current_branch,
     get_remote_url,
-    set_remote_url,
+    update_unavailable_reason,
+    run_git_command,
     check_for_updates,
     pull_updates,
     pull_to_commit,
@@ -29,6 +30,30 @@ from bot.utils.git_utils import (
     install_requirements,
     restart_bot,
 )
+
+
+async def _install_or_rollback(target, old_commit: str | None) -> bool:
+    """Ставит зависимости. Если pip упал — возвращает код на коммит до обновления."""
+    success, req_message = await asyncio.to_thread(install_requirements)
+    if success:
+        return True
+    rolled = ""
+    if old_commit:
+        ok, output = await asyncio.to_thread(run_git_command, ['reset', '--hard', old_commit], 120)
+        rolled = (
+            "\n\nКод возвращён на коммит до обновления."
+            if ok else
+            f"\n\nНе удалось откатить код:\n<pre>{escape_html(output)}</pre>"
+        )
+    logger.error(f"Ошибка установки зависимостей: {req_message}")
+    await safe_edit_or_send(
+        target,
+        f"⚠️ <b>Ошибка установки зависимостей</b>\n\n<pre>{escape_html(req_message)}</pre>{rolled}\n\n"
+        "Бот не перезапущен.",
+    )
+    return False
+
+
 from bot.keyboards.admin import (
     bot_settings_kb,
     bot_mode_toggle_confirm_kb,
@@ -42,6 +67,7 @@ from bot.keyboards.admin import (
 logger = logging.getLogger(__name__)
 
 from bot.utils.text import safe_edit_or_send, escape_html
+from bot.utils.message_ref import message_ref, message_from_ref
 from bot.utils.update_block import is_update_blocked, get_blocked_message, try_unblock, set_update_blocked
 
 router = Router()
@@ -161,18 +187,20 @@ async def admin_update_cmd(message: Message, state: FSMContext):
     """Скрытая команда экстренного обновления для администраторов."""
     if not is_admin(message.from_user.id):
         return
-        
-    # Проверяем и обновляем remote URL если нужно
-    current_remote = get_remote_url()
-    if current_remote != GITHUB_REPO_URL and GITHUB_REPO_URL:
-        set_remote_url(GITHUB_REPO_URL)
+
+    blocked = update_unavailable_reason()
+    if blocked:
+        await safe_edit_or_send(message, f"❌ <b>Обновление недоступно</b>\n\n{escape_html(blocked)}")
+        return
+
+    old_commit = await asyncio.to_thread(get_current_commit)
         
     await safe_edit_or_send(message,
         "🔄 <b>Экстренное обновление...</b>\n\n"
         "Загружаю изменения с GitHub..."
     )
     
-    success, log_message = pull_updates()
+    success, log_message = await asyncio.to_thread(pull_updates)
     
     if not success:
         await safe_edit_or_send(message,
@@ -191,15 +219,7 @@ async def admin_update_cmd(message: Message, state: FSMContext):
     await state.clear()
     await asyncio.sleep(2)
     
-    # Устанавливаем/обновляем зависимости
-    success, req_message = install_requirements()
-    if not success:
-        logger.error(f"Ошибка установки зависимостей: {req_message}")
-        await safe_edit_or_send(message,
-            f"⚠️ <b>Ошибка установки зависимостей</b>\n\n{req_message}\n\n"
-            "Бот не будет перезапущен. Проверьте requirements.txt и попробуйте снова.",
-            force_new=True
-        )
+    if not await _install_or_rollback(message, old_commit):
         return
     
     restart_bot()
@@ -227,10 +247,15 @@ async def show_update_confirm(callback: CallbackQuery, state: FSMContext):
         await callback.answer()
         return
     
-    # Проверяем и обновляем remote URL если нужно
-    current_remote = get_remote_url()
-    if current_remote != GITHUB_REPO_URL:
-        set_remote_url(GITHUB_REPO_URL)
+    blocked = update_unavailable_reason()
+    if blocked:
+        await safe_edit_or_send(
+            callback.message,
+            f"❌ <b>Обновление недоступно</b>\n\n{escape_html(blocked)}",
+            reply_markup=back_and_home_kb("admin_bot_settings"),
+        )
+        await callback.answer()
+        return
 
     # Проверяем условия разблокировки
     try_unblock()
@@ -250,7 +275,7 @@ async def show_update_confirm(callback: CallbackQuery, state: FSMContext):
     )
     
     # Проверяем наличие обновлений
-    success, commits_behind, log_text, has_blocking, blocking_commit, is_beta_only = check_for_updates()
+    success, commits_behind, log_text, has_blocking, blocking_commit, is_beta_only = await asyncio.to_thread(check_for_updates)
     
     if not success:
         await safe_edit_or_send(callback.message, 
@@ -363,6 +388,7 @@ async def update_bot_confirmed(callback: CallbackQuery, state: FSMContext):
     data = await state.get_data()
     has_blocking = data.get('has_blocking', False)
     blocking_commit = data.get('blocking_commit')
+    old_commit = await asyncio.to_thread(get_current_commit)
     
     if has_blocking and blocking_commit:
         # Блокирующее обновление — обновляем до конкретного коммита
@@ -371,7 +397,7 @@ async def update_bot_confirmed(callback: CallbackQuery, state: FSMContext):
             f"Обновляю до коммита <code>{blocking_commit['hash'][:8]}</code>..."
         )
         
-        success, message = pull_to_commit(blocking_commit['hash'])
+        success, message = await asyncio.to_thread(pull_to_commit, blocking_commit['hash'])
     else:
         # Обычное обновление — git pull
         await safe_edit_or_send(callback.message, 
@@ -379,7 +405,7 @@ async def update_bot_confirmed(callback: CallbackQuery, state: FSMContext):
             "Загружаю изменения с GitHub..."
         )
         
-        success, message = pull_updates()
+        success, message = await asyncio.to_thread(pull_updates)
     
     if not success:
         await safe_edit_or_send(callback.message, 
@@ -413,14 +439,7 @@ async def update_bot_confirmed(callback: CallbackQuery, state: FSMContext):
     # Даём время на отправку сообщения
     await asyncio.sleep(2)
     
-    # Устанавливаем/обновляем зависимости
-    success, req_message = install_requirements()
-    if not success:
-        logger.error(f"Ошибка установки зависимостей: {req_message}")
-        await safe_edit_or_send(callback.message,
-            f"⚠️ <b>Ошибка установки зависимостей</b>\n\n{req_message}\n\n"
-            "Бот не будет перезапущен. Проверьте requirements.txt и попробуйте снова."
-        )
+    if not await _install_or_rollback(callback.message, old_commit):
         return
     
     # Перезапускаем бота
@@ -474,21 +493,36 @@ async def force_overwrite_confirmed(callback: CallbackQuery, state: FSMContext):
     if not is_admin(callback.from_user.id):
         await callback.answer("⛔ Доступ запрещён", show_alert=True)
         return
+    from config import ALLOW_FORCE_GIT_RESET
+    if not ALLOW_FORCE_GIT_RESET:
+        await callback.answer("❌ Force reset отключён (ALLOW_FORCE_GIT_RESET=0)", show_alert=True)
+        return
     
+    blocked = update_unavailable_reason()
+    if blocked:
+        await safe_edit_or_send(
+            callback.message,
+            f"❌ <b>Обновление недоступно</b>\n\n{escape_html(blocked)}",
+            reply_markup=back_and_home_kb("admin_bot_settings"),
+        )
+        await callback.answer()
+        return
+
     await safe_edit_or_send(callback.message, 
         "🔄 <b>Принудительная перезапись...</b>\n\n"
         "Связываюсь с репозиторием и проверяю обновления..."
     )
+    old_commit = await asyncio.to_thread(get_current_commit)
     
     # Проверяем наличие блокирующих коммитов перед перезаписью
     from bot.utils.git_utils import get_pending_commits_list, find_first_blocking_commit
     
-    success_fetch, pending_commits = get_pending_commits_list()
+    success_fetch, pending_commits = await asyncio.to_thread(get_pending_commits_list)
     blocking_commit = find_first_blocking_commit(pending_commits) if success_fetch else None
     
     if blocking_commit:
         # Есть блокирующий коммит — обновляемся только до него (через reset --hard)
-        success, message = pull_to_commit(blocking_commit['hash'])
+        success, message = await asyncio.to_thread(pull_to_commit, blocking_commit['hash'])
         
         if not success:
             await safe_edit_or_send(callback.message, 
@@ -515,7 +549,7 @@ async def force_overwrite_confirmed(callback: CallbackQuery, state: FSMContext):
         )
     else:
         # Нет блокирующих коммитов — полная перезапись
-        success, message = force_pull_updates()
+        success, message = await asyncio.to_thread(force_pull_updates)
         
         if not success:
             await safe_edit_or_send(callback.message, 
@@ -540,14 +574,7 @@ async def force_overwrite_confirmed(callback: CallbackQuery, state: FSMContext):
     # Даём время на отправку сообщения
     await asyncio.sleep(2)
     
-    # Устанавливаем/обновляем зависимости
-    success, req_message = install_requirements()
-    if not success:
-        logger.error(f"Ошибка установки зависимостей: {req_message}")
-        await safe_edit_or_send(callback.message,
-            f"⚠️ <b>Ошибка установки зависимостей</b>\n\n{req_message}\n\n"
-            "Бот не будет перезапущен. Проверьте requirements.txt и попробуйте снова."
-        )
+    if not await _install_or_rollback(callback.message, old_commit):
         return
     
     # Перезапускаем бота
@@ -570,6 +597,7 @@ async def edit_texts_menu(callback: CallbackQuery, state: FSMContext):
     if not is_admin(callback.from_user.id):
         await callback.answer("⛔ Доступ запрещён", show_alert=True)
         return
+    await state.clear()
     
     from aiogram.utils.keyboard import InlineKeyboardBuilder
     from bot.keyboards.admin import back_and_home_kb
@@ -781,7 +809,7 @@ async def edit_link_url_start(callback: CallbackQuery, state: FSMContext):
     }
     
     await state.set_state(AdminStates.waiting_for_link_url)
-    await state.update_data(editing_btn_id=btn_id, return_to=f"edit_link:{link_type}", editing_message=callback.message)
+    await state.update_data(editing_btn_id=btn_id, return_to=f"edit_link:{link_type}", editing_message=message_ref(callback.message))
     
     await safe_edit_or_send(callback.message, 
         f"🔗 <b>Изменение ссылки: {titles[link_type]}</b>\n\n"
@@ -804,7 +832,7 @@ async def edit_link_url_save(message: Message, state: FSMContext):
     data = await state.get_data()
     btn_id = data.get('editing_btn_id')
     return_to = data.get('return_to', 'admin_edit_texts')
-    editing_message = data.get('editing_message')
+    editing_message = message_from_ref(message.bot, data.get('editing_message'))
     
     if not btn_id:
         await state.clear()
@@ -966,10 +994,9 @@ async def show_stop_bot_confirm(callback: CallbackQuery, state: FSMContext):
         return
     
     await safe_edit_or_send(callback.message, 
-        "🛑 <b>Остановка бота</b>\n\n"
-        "Вы уверены, что хотите остановить бот?\n\n"
-        "⚠️ Бот перестанет отвечать на сообщения пользователей "
-        "до следующего ручного запуска.",
+        "🔄 <b>Перезапуск бота</b>\n\n"
+        "Процесс завершится. systemd и Docker поднимут его снова через несколько секунд.\n\n"
+        "Полная остановка — это <code>systemctl stop</code> или <code>docker stop</code> на сервере.",
         reply_markup=stop_bot_confirm_kb()
     )
     await callback.answer()
@@ -983,10 +1010,10 @@ async def stop_bot_confirmed(callback: CallbackQuery, state: FSMContext):
         return
     
     await safe_edit_or_send(callback.message, 
-        "🛑 <b>Бот останавливается...</b>\n\n"
-        "Спасибо за использование!"
+        "🔄 <b>Бот перезапускается...</b>\n\n"
+        "Сервис поднимет его снова через несколько секунд."
     )
-    await callback.answer("Бот останавливается...", show_alert=True)
+    await callback.answer("Бот перезапускается...", show_alert=True)
     
     logger.info(f"🛑 Бот остановлен администратором {callback.from_user.id}")
     

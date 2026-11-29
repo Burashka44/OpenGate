@@ -129,23 +129,13 @@ def mark_retry(row_id: int, error: str) -> None:
 
 async def process_outbox(bot=None) -> int:
     """Обрабатывает pending outbox. Возвращает число успешных."""
-    from bot.services.billing import fulfill_paid_order, pay_referral_once, notify_payment_once
-    from database.requests import get_setting
+    from bot.services.billing import complete_webhook_payment
 
-    use_v2 = get_setting('webhook_postpay_v2', '0') == '1'
     done = 0
     for row in claim_pending():
         order_id = row['order_id']
         try:
-            if use_v2:
-                success, text, order = await fulfill_paid_order(order_id)
-                if success and order:
-                    await pay_referral_once(order)
-                    if bot:
-                        await notify_payment_once(bot, order, text)
-            else:
-                from bot.services.billing import process_payment_order
-                success, text, order = await process_payment_order(order_id)
+            success, text, _order = await complete_webhook_payment(bot, order_id)
             if success:
                 mark_done(row['id'])
                 done += 1
@@ -155,3 +145,17 @@ async def process_outbox(bot=None) -> int:
             logger.exception(f"outbox process id={row['id']}: {e}")
             mark_retry(row['id'], str(e))
     return done
+
+
+async def outbox_retry_loop(bot, interval: float = 60.0) -> None:
+    """Периодически дожимает pending-события (после сбоя панели / рестарта)."""
+    import asyncio
+
+    while True:
+        try:
+            await asyncio.sleep(interval)
+            await process_outbox(bot)
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            logger.error(f"outbox_retry_loop: {e}")

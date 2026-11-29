@@ -270,64 +270,15 @@ async def handle_qr(request: web.Request) -> web.Response:
 # ============================================================================
 
 async def _fulfill_webhook_order(request: web.Request, order_id: str, provider: str) -> None:
-    """
-    Общая выдача по вебхуку.
-
-    При webhook_postpay_v2=1: fulfill → referral once → notify once (без FSM config).
-    Иначе (legacy): process_payment_order + простое уведомление.
-    """
-    from database.requests import get_setting, get_user_by_id
+    """Выдача по вебхуку без outbox: fulfill → referral once → notify once → алерт."""
+    from bot.services.billing import complete_webhook_payment
     from bot.services.http_utils import log_ctx
 
-    use_v2 = get_setting('webhook_postpay_v2', '0') == '1'
     bot = request.app.get(BOT_APP_KEY)
     log_ctx(logger, logging.INFO, f"Webhook {provider} fulfill start", order_id=order_id)
-
-    if use_v2:
-        from bot.services.billing import fulfill_paid_order, pay_referral_once, notify_payment_once
-        success, text, order = await fulfill_paid_order(order_id)
-        if not (success and order):
-            logger.warning(f"Webhook {provider}: ордер {order_id} не обработан: {text}")
-            return
-        await pay_referral_once(order)
-        if bot:
-            await notify_payment_once(bot, order, text)
-        try:
-            from bot.services.alerts import send_payment_alert
-            if bot:
-                await send_payment_alert(bot, order)
-        except Exception as e:
-            logger.debug(f"Webhook {provider}: алерт не отправлен: {e}")
-        return
-
-    from bot.services.billing import process_payment_order
-    success, text, order = await process_payment_order(order_id)
+    success, text, order = await complete_webhook_payment(bot, order_id)
     if not (success and order):
         logger.warning(f"Webhook {provider}: ордер {order_id} не обработан: {text}")
-        return
-
-    if not bot:
-        return
-    user = get_user_by_id(order['user_id'])
-    if not user:
-        return
-    try:
-        from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
-        kb = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="🔑 Мои ключи", callback_data="my_keys")],
-            [InlineKeyboardButton(text="🈴 На главную", callback_data="start")],
-        ])
-        await bot.send_message(
-            chat_id=user['telegram_id'], text=text, reply_markup=kb, parse_mode='HTML'
-        )
-    except Exception as e:
-        logger.warning(f"Webhook {provider}: не удалось уведомить пользователя: {e}")
-
-    try:
-        from bot.services.alerts import send_payment_alert
-        await send_payment_alert(bot, order)
-    except Exception as e:
-        logger.debug(f"Webhook {provider}: алерт не отправлен: {e}")
 
 
 async def _enqueue_or_fulfill(

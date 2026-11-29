@@ -14,6 +14,7 @@ from aiogram.fsm.context import FSMContext
 from bot.states.admin_states import AdminStates
 from bot.utils.admin import is_admin
 from bot.utils.text import safe_edit_or_send
+from bot.utils.message_ref import message_ref, message_from_ref
 from bot.utils.message_editor import (
     get_message_data, save_message_data, detect_message_type,
     editor_kb, editor_help_kb, send_editor_message,
@@ -68,7 +69,7 @@ async def show_message_editor(
     await state.set_state(AdminStates.waiting_for_message)
     await state.update_data(
         editing_key=key,
-        editor_message=result,  # Message объект для перерисовки
+        editor_message=message_ref(result),
         back_callback=back_callback,
         allowed_types=allowed_types,
         help_text=help_text,
@@ -103,7 +104,7 @@ async def show_editor_help(callback: CallbackQuery, state: FSMContext):
     )
     
     # Обновляем сохранённое сообщение
-    await state.update_data(editor_message=result)
+    await state.update_data(editor_message=message_ref(result))
     await callback.answer()
 
 @router.callback_query(F.data == "msg_editor_noop_alert")
@@ -169,7 +170,7 @@ async def handle_editor_input(message: Message, state: FSMContext):
     back_callback = data.get('back_callback')
     help_text = data.get('help_text')
     allowed_types = data.get('allowed_types', ['text', 'photo', 'video', 'animation'])
-    editor_message = data.get('editor_message')
+    editor_message = message_from_ref(message.bot, data.get('editor_message'))
     
     if not key:
         await state.clear()

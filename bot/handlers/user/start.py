@@ -206,8 +206,11 @@ async def cmd_start(message: Message, state: FSMContext, command: CommandObject)
     # Промокод: /start promo_{code} — сразу активируем
     if args and args.startswith('promo_'):
         from database.requests import activate_promo
-        from bot.services.billing import apply_promo_effect
-        (ok, msg, promo) = activate_promo(args[6:], user['id'])
+        from bot.services.billing import apply_promo_effect, days_promo_without_key
+        if days_promo_without_key(user['id'], args[6:]):
+            ok, msg, promo = False, "❌ Промокод на дни продлевает активный ключ, а его нет. Код не списан.", None
+        else:
+            (ok, msg, promo) = activate_promo(args[6:], user['id'])
         if ok and promo:
             msg = await apply_promo_effect(user['id'], promo)
         await safe_edit_or_send(message, msg, force_new=True)

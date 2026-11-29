@@ -23,14 +23,17 @@ COPY . .
 RUN cp config.py.example config.py \
     && mkdir -p logs database backup \
     && useradd -r -u 10001 -d /app -s /usr/sbin/nologin opengate \
-    && chown -R opengate:opengate /app
+    && chown -R opengate:opengate /app \
+    && sed -i 's/\r$//' docker-entrypoint.sh \
+    && chmod +x docker-entrypoint.sh
 
-USER opengate
-
+# Стартует от root только чтобы поправить владельца bind-mount'ов,
+# затем entrypoint переключается на opengate (uid 10001).
 EXPOSE 8081
 
 # Heartbeat пишет main.py; если файла нет / устарел — контейнер unhealthy.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=45s --retries=3 \
     CMD python -c "import time,pathlib; p=pathlib.Path('logs/heartbeat'); assert p.exists() and time.time()-p.stat().st_mtime<90"
 
+ENTRYPOINT ["/app/docker-entrypoint.sh"]
 CMD ["python", "main.py"]

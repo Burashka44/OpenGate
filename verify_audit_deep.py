@@ -67,7 +67,7 @@ else:
 
 # Also test update_order_tariff against a real tariff if present
 with _gdb() as conn:
-    real = conn.execute("SELECT id, price_cents, price_stars, price_rub, duration_days FROM tariffs LIMIT 1").fetchone()
+    real = conn.execute("SELECT id, price_cents, price_stars, price_rub, duration_days FROM tariffs WHERE is_active = 1 LIMIT 1").fetchone()
 if real:
     real_t = dict(real)
     real_t["price_cents"] = max(1, int(real_t["price_cents"] or 100) // 2)

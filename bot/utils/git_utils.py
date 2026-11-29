@@ -25,6 +25,30 @@ def get_project_root() -> str:
     return os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
+def update_unavailable_reason() -> Optional[str]:
+    """
+    Почему обновление из бота нельзя выполнять в этой установке.
+    None — обычный каталог с доступным .git.
+    """
+    root = get_project_root()
+    if os.path.exists('/.dockerenv'):
+        return (
+            "В Docker обновление из бота не сохраняется: в образе нет git, "
+            "а каталог кода пропадёт при пересоздании контейнера. "
+            "Обновите образ и пересоздайте контейнер."
+        )
+    git_dir = os.path.join(root, '.git')
+    if not os.path.isdir(git_dir):
+        return "Каталога .git нет — обновление из бота недоступно."
+    if not os.access(root, os.W_OK) or not os.access(git_dir, os.W_OK):
+        return (
+            "Каталог бота только для чтения. Так устроен штатный systemd "
+            "(ProtectSystem). Остановите сервис, выполните git pull и pip на сервере "
+            "и запустите сервис снова."
+        )
+    return None
+
+
 def run_git_command(args: List[str], timeout: int = 30) -> Tuple[bool, str]:
     """
     Выполняет git-команду.
@@ -206,6 +230,9 @@ def pull_to_commit(commit_hash: str) -> Tuple[bool, str]:
     Returns:
         (success, message) — результат операции
     """
+    deny = _assert_remote_allowlisted()
+    if deny:
+        return False, deny
     try:
         success, output = run_git_command(['reset', '--hard', commit_hash], timeout=120)
         if not success:
@@ -290,8 +317,8 @@ def _assert_remote_allowlisted() -> Optional[str]:
     if current and _norm(current) != _norm(expected):
         return (
             f"❌ Remote origin не совпадает с GITHUB_REPO_URL.\n"
-            f"origin: <code>{current}</code>\n"
-            f"config: <code>{expected}</code>"
+            f"origin: <code>{escape_html(current)}</code>\n"
+            f"config: <code>{escape_html(expected)}</code>"
         )
     return None
 

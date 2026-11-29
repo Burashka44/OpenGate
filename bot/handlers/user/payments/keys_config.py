@@ -71,10 +71,19 @@ async def process_new_key_server_selection(callback: CallbackQuery, state: FSMCo
     from bot.services.vpn_api import get_client, VPNAPIError, is_subscription_mode
     from bot.keyboards.user import new_key_inbound_list_kb
     from bot.states.user_states import NewKeyConfig
+    from database.requests import find_order_by_order_id, get_active_servers
+    from bot.utils.groups import get_servers_for_key
     server_id = int(callback.data.split(':')[1])
     server = get_server_by_id(server_id)
     if not server:
         await callback.answer('Сервер не найден', show_alert=True)
+        return
+    data = await state.get_data()
+    order = find_order_by_order_id(data.get('new_key_order_id')) if data.get('new_key_order_id') else None
+    tariff_id = order.get('tariff_id') if order else None
+    allowed = get_servers_for_key(tariff_id) if tariff_id else get_active_servers()
+    if server_id not in {s['id'] for s in allowed}:
+        await callback.answer('❌ Сервер недоступен для этого тарифа', show_alert=True)
         return
     await state.update_data(new_key_server_id=server_id)
 
@@ -109,7 +118,52 @@ async def process_new_key_server_selection(callback: CallbackQuery, state: FSMCo
     await callback.answer()
 
 
+_configuring_orders: set = set()
+
+
+def _panel_days_left(key_id, fallback: int) -> int:
+    """Дни до expires_at ключа в БД (срок идёт с момента оплаты, а не настройки)."""
+    from datetime import datetime
+    from database.requests import get_vpn_key_by_id
+    key = get_vpn_key_by_id(key_id) if key_id else None
+    try:
+        delta = datetime.fromisoformat(str(key['expires_at'])) - datetime.now()
+    except Exception:
+        return fallback
+    days = delta.days + (1 if delta.seconds > 0 else 0)
+    return max(1, days)
+
+
+async def _guarded_final(callback: CallbackQuery, state: FSMContext, impl, *args):
+    """Один ключ на ордер: защита от двойного нажатия и повторной настройки."""
+    from database.requests import find_order_by_order_id, get_vpn_key_by_id
+    data = await state.get_data()
+    order_id = data.get('new_key_order_id')
+    if order_id and order_id in _configuring_orders:
+        await callback.answer('⏳ Ключ уже создаётся', show_alert=True)
+        return
+    key_id = data.get('new_key_id')
+    if not key_id and order_id:
+        order = find_order_by_order_id(order_id)
+        key_id = order.get('vpn_key_id') if order else None
+    key = get_vpn_key_by_id(key_id) if key_id else None
+    if key and key.get('panel_email'):
+        await state.clear()
+        await callback.answer('Ключ уже настроен — он в разделе «Мои ключи»', show_alert=True)
+        return
+    if order_id:
+        _configuring_orders.add(order_id)
+    try:
+        await impl(callback, state, *args)
+    finally:
+        _configuring_orders.discard(order_id)
+
+
 async def process_new_key_subscription_final(callback: CallbackQuery, state: FSMContext, server_id: int):
+    await _guarded_final(callback, state, _process_new_key_subscription_final, server_id)
+
+
+async def _process_new_key_subscription_final(callback: CallbackQuery, state: FSMContext, server_id: int):
     """
     Финальный этап создания ключа в режиме Subscription.
 
@@ -164,7 +218,7 @@ async def process_new_key_subscription_final(callback: CallbackQuery, state: FSM
         if not inbounds:
             raise RuntimeError('На сервере нет доступных inbound')
 
-        days = order.get('period_days') or order.get('duration_days') or 30
+        days = _panel_days_left(key_id, order.get('period_days') or order.get('duration_days') or 30)
         _tariff_data = get_tariff_by_id(order['tariff_id'])
         limit_gb = (_tariff_data.get('traffic_limit_gb', 0) or 0) if _tariff_data else 0
 
@@ -225,6 +279,10 @@ async def process_new_key_inbound_selection(callback: CallbackQuery, state: FSMC
     await process_new_key_final(callback, state, server_id, inbound_id)
 
 async def process_new_key_final(callback: CallbackQuery, state: FSMContext, server_id: int, inbound_id: int):
+    await _guarded_final(callback, state, _process_new_key_final, server_id, inbound_id)
+
+
+async def _process_new_key_final(callback: CallbackQuery, state: FSMContext, server_id: int, inbound_id: int):
     """Финальный этап создания ключа."""
     from database.requests import get_server_by_id, update_vpn_key_config, update_payment_key_id, find_order_by_order_id, get_user_internal_id, get_key_details_for_user, create_initial_vpn_key
     from bot.services.vpn_api import get_client
@@ -261,7 +319,7 @@ async def process_new_key_final(callback: CallbackQuery, state: FSMContext, serv
         user_fake_dict = {'telegram_id': telegram_id, 'username': username}
         panel_email = generate_unique_email(user_fake_dict)
         client = await get_client(server_id)
-        days = order.get('period_days') or order.get('duration_days') or 30
+        days = _panel_days_left(key_id, order.get('period_days') or order.get('duration_days') or 30)
         # Лимит трафика из тарифа (0 = безлимит на панели)
         from database.requests import get_tariff_by_id as _get_tariff_for_limit
         _tariff_data = _get_tariff_for_limit(order['tariff_id'])

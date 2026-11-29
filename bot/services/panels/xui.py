@@ -21,6 +21,57 @@ logger = logging.getLogger(__name__)
 
 
 from .base import BaseVPNClient, VPNAPIError
+
+# 3x-UI 2.x требует уникальный email на всю панель, поэтому в режиме subscription
+# клиенты в дополнительных inbound получают email вида "<base>__in<inbound_id>".
+EMAIL_INBOUND_SUFFIX = "__in"
+
+
+def email_matches(candidate: str, email: str) -> bool:
+    """Клиент панели принадлежит ключу с email (сам email или его inbound-вариант)."""
+    if not candidate or not email:
+        return False
+    if candidate == email:
+        return True
+    prefix = f"{email}{EMAIL_INBOUND_SUFFIX}"
+    return candidate.startswith(prefix) and candidate[len(prefix):].isdigit()
+
+
+def base_email(candidate: str) -> str:
+    """'user_1__in7' → 'user_1'; остальные email без изменений."""
+    head, sep, tail = (candidate or "").rpartition(EMAIL_INBOUND_SUFFIX)
+    return head if sep and head and tail.isdigit() else (candidate or "")
+
+
+def _as_dict(raw: Any) -> Dict[str, Any]:
+    """settings/streamSettings: 2.x отдаёт JSON-строку, 3.x — объект."""
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw:
+        try:
+            value = json.loads(raw)
+            return value if isinstance(value, dict) else {}
+        except json.JSONDecodeError:
+            return {}
+    return {}
+
+
+def _legacy_client_key(protocol: str, client: Dict[str, Any]) -> str:
+    """clientId для updateClient/delClient в 3x-UI 2.x: зависит от протокола."""
+    if protocol == 'trojan':
+        return client.get('password') or ''
+    if protocol == 'shadowsocks':
+        return client.get('email') or ''
+    return client.get('id') or client.get('password') or ''
+
+
+def _tg_id_int(tg_id: Any) -> int:
+    try:
+        return int(str(tg_id).strip() or 0)
+    except ValueError:
+        return 0
+
+
 class XUIClient(BaseVPNClient):
     """
     Клиент для работы с API 3X-UI панели.
@@ -64,16 +115,45 @@ class XUIClient(BaseVPNClient):
         # Используется build_subscription_url() — за сессию запрашивается один раз.
         self._panel_settings: Optional[Dict[str, Any]] = None
 
+        # Client-centric API (/panel/api/clients/*): 3x-UI 3.x и LucX.
+        # None = ещё не проверяли (см. uses_client_api).
+        self._client_api: Optional[bool] = None
+
         logger.debug(
             f"Инициализирован XUIClient для {server['name']}: {self.base_url} "
             f"(api_token={'есть' if self.api_token else 'нет'})"
         )
     
+    def _ssl_option(self):
+        """
+        False — не проверять сертификат (самоподписанные панели, как раньше).
+        None — обычная проверка TLS.
+        Включается настройкой panel_ssl_verify=1 или extra_config {"ssl_verify": true}.
+        """
+        if (self.protocol or '').lower() != 'https':
+            return False
+        raw = self.server.get('extra_config')
+        if raw:
+            try:
+                cfg = json.loads(raw) if isinstance(raw, str) else raw
+                if isinstance(cfg, dict) and cfg.get('ssl_verify'):
+                    return None
+            except (json.JSONDecodeError, TypeError):
+                pass
+        try:
+            from database.db_settings import get_setting
+            if (get_setting('panel_ssl_verify', '0') or '0') == '1':
+                return None
+        except Exception:
+            pass
+        return False
+
     async def _ensure_session(self) -> aiohttp.ClientSession:
         """Создаёт сессию если её нет."""
         if self.session is None or self.session.closed:
             # Unsafe=True важно для IP-адресов и самоподписанных сертификатов
-            connector = aiohttp.TCPConnector(ssl=False)
+            ssl_opt = self._ssl_option()
+            connector = aiohttp.TCPConnector(ssl=ssl_opt) if ssl_opt is False else aiohttp.TCPConnector()
             jar = aiohttp.CookieJar(unsafe=True)
             from bot.services.http_utils import DEFAULT_CLIENT_TIMEOUT
             self.session = aiohttp.ClientSession(connector=connector, cookie_jar=jar, timeout=DEFAULT_CLIENT_TIMEOUT)
@@ -485,8 +565,119 @@ class XUIClient(BaseVPNClient):
             Список inbound-подключений
         """
         result = await self._request("GET", "/panel/api/inbounds/list")
-        return result.get("obj", [])
-    
+        inbounds = result.get("obj") or []
+        # Единый формат для вызывающего кода: JSON-строки, как в 3x-UI 2.x
+        for inbound in inbounds:
+            for field in ("settings", "streamSettings", "sniffing"):
+                value = inbound.get(field)
+                if isinstance(value, (dict, list)):
+                    inbound[field] = json.dumps(value, ensure_ascii=False)
+        return inbounds
+
+    async def uses_client_api(self) -> bool:
+        """
+        True, если панель поддерживает client-centric API (3x-UI 3.x, LucX).
+        В 3x-UI 3.x старые /panel/api/inbounds/addClient|updateClient|delClient удалены.
+        """
+        if self._client_api is not None:
+            return self._client_api
+        if not self.is_authenticated:
+            await self.login()
+        session = await self._ensure_session()
+        url = f"{self.base_url}/panel/api/clients/get/__opengate_probe__"
+        try:
+            async with session.get(url, headers=self._build_headers("GET")) as resp:
+                if resp.status == 200:
+                    data = await resp.json(content_type=None)
+                    self._client_api = isinstance(data, dict) and 'success' in data
+                elif resp.status == 404:
+                    self._client_api = False
+                else:
+                    return False
+        except (aiohttp.ClientError, asyncio.TimeoutError, json.JSONDecodeError):
+            return False
+        logger.info(
+            f"{self.server['name']}: client API {'есть (3x-UI 3.x / LucX)' if self._client_api else 'нет (3x-UI 2.x)'}"
+        )
+        return self._client_api
+
+    async def _v3_get_client(self, email: str) -> Optional[Dict[str, Any]]:
+        """GET /panel/api/clients/get/{email} → {'client': {...}, 'inboundIds': [...]} или None."""
+        from urllib.parse import quote
+        try:
+            result = await self._request(
+                "GET", f"/panel/api/clients/get/{quote(email, safe='')}", retry=False, log_error=False
+            )
+        except VPNAPIError as e:
+            if "not found" in str(e).lower():
+                return None
+            raise
+        obj = result.get("obj")
+        if isinstance(obj, dict) and isinstance(obj.get("client"), dict):
+            return obj
+        if isinstance(obj, dict) and obj.get("email"):
+            return {"client": obj, "inboundIds": obj.get("inboundIds") or []}
+        return None
+
+    async def _v3_update_client(self, email: str, mutate) -> int:
+        """Читает клиента, применяет mutate(client) (False = без изменений) и сохраняет."""
+        from urllib.parse import quote
+        obj = await self._v3_get_client(email)
+        if not obj:
+            raise VPNAPIError(f"Клиент {email} не найден на панели")
+        client = dict(obj["client"])
+        if mutate(client) is False:
+            return 0
+        # В записи клиента 3.x 'id' — числовой PK, а UUID протокола лежит в 'uuid';
+        # update ждёт UUID в 'id', иначе панель перевыпустит секреты и конфиг клиента сломается.
+        # Пустые поля GET отдаёт строками ("allowedIPs": ""), а update ждёт массивы — не шлём их.
+        client.pop("id", None)
+        record_uuid = client.pop("uuid", None)
+        if record_uuid:
+            client["id"] = record_uuid
+        client = {k: v for k, v in client.items() if v not in ("", None)}
+        await self._request("POST", f"/panel/api/clients/update/{quote(email, safe='')}", data=client)
+        return 1
+
+    async def _legacy_update_clients(self, email: str, inbound_id: int, client_uuid: str, mutate) -> int:
+        """
+        3x-UI 2.x: обновляет всех клиентов ключа (email и его inbound-варианты, а также
+        клиента inbound_id/client_uuid) через updateClient с протокольным clientId.
+        Все поля клиента сохраняются, mutate меняет только нужные.
+        """
+        from urllib.parse import quote
+        inbounds = await self.get_inbounds()
+        found = 0
+        updated = 0
+        for inbound in inbounds:
+            protocol = inbound.get('protocol', '')
+            for cl in _as_dict(inbound.get('settings')).get('clients', []):
+                by_key = (
+                    inbound.get('id') == inbound_id and client_uuid
+                    and client_uuid in (cl.get('id'), cl.get('password'))
+                )
+                if not (by_key or email_matches(cl.get('email', ''), email)):
+                    continue
+                found += 1
+                new_client = dict(cl)
+                if mutate(new_client) is False:
+                    continue
+                key = _legacy_client_key(protocol, cl)
+                await self._request(
+                    "POST",
+                    f"/panel/api/inbounds/updateClient/{quote(key, safe='')}",
+                    data={"id": inbound['id'], "settings": json.dumps({"clients": [new_client]})},
+                )
+                updated += 1
+        if not found:
+            raise VPNAPIError(f"Клиент {email} не найден на панели")
+        return updated
+
+    async def _update_client(self, email: str, inbound_id: int, client_uuid: str, mutate) -> int:
+        if await self.uses_client_api():
+            return await self._v3_update_client(email, mutate)
+        return await self._legacy_update_clients(email, inbound_id, client_uuid, mutate)
+
     async def get_server_status(self) -> Dict[str, Any]:
         """
         Получает статус сервера (CPU, память, uptime).
@@ -581,8 +772,11 @@ class XUIClient(BaseVPNClient):
             Количество пользователей онлайн
         """
         try:
-            # Запрос к /panel/api/inbounds/onlines
-            response = await self._request("POST", "/panel/api/inbounds/onlines", retry=False, log_error=False)
+            endpoint = (
+                "/panel/api/clients/onlines" if await self.uses_client_api()
+                else "/panel/api/inbounds/onlines"
+            )
+            response = await self._request("POST", endpoint, retry=False, log_error=False)
             if response.get("success") and response.get("obj"):
                 return len(response["obj"])
         except VPNAPIError:
@@ -628,23 +822,28 @@ class XUIClient(BaseVPNClient):
         if expire_days <= 0:
             raise ValueError("Срок действия ключа должен быть больше 0 дней")
 
+        if await self.uses_client_api():
+            return await self._v3_add_or_attach(
+                inbound_id, email, total_gb, expire_days, limit_ip, enable, tg_id, flow, sub_id
+            )
+
         # Определяем протокол inbound для правильной структуры клиента
         protocol = ""
         method = ""
+        email_taken_elsewhere = False
         try:
             inbounds = await self.get_inbounds()
             for ib in inbounds:
+                settings = _as_dict(ib.get('settings'))
                 if ib['id'] == inbound_id:
                     protocol = ib.get('protocol', '')
-                    settings_raw = ib.get('settings', '{}')
-                    if isinstance(settings_raw, str):
-                        settings = json.loads(settings_raw)
-                    else:
-                        settings = settings_raw
                     method = settings.get('method', '')
-                    break
+                elif any(cl.get('email') == email for cl in settings.get('clients', [])):
+                    email_taken_elsewhere = True
         except Exception:
             pass
+        if email_taken_elsewhere:
+            email = f"{email}{EMAIL_INBOUND_SUFFIX}{inbound_id}"
 
         client_uuid = str(uuid.uuid4())
         
@@ -665,7 +864,7 @@ class XUIClient(BaseVPNClient):
         expire_time = int((time.time() + expire_days * 86400) * 1000) if expire_days > 0 else 0
         
         # Лимит трафика (байты)
-        total_bytes = total_gb * 1024 * 1024 * 1024 if total_gb > 0 else 0
+        total_bytes = int(total_gb * 1024 ** 3) if total_gb > 0 else 0
         
         # Базовая структура клиента
         client_entry = {
@@ -709,6 +908,49 @@ class XUIClient(BaseVPNClient):
             "expire_time": expire_time,
             "total_gb": total_gb,
             "sub_id": client_entry["subId"],
+        }
+
+    async def _v3_add_or_attach(
+        self, inbound_id: int, email: str, total_gb: int, expire_days: int,
+        limit_ip: int, enable: bool, tg_id: str, flow: str, sub_id: Optional[str],
+    ) -> Dict[str, Any]:
+        """3x-UI 3.x / LucX: один клиент на email; новый inbound — attach к существующему."""
+        from urllib.parse import quote
+        expire_time = int((time.time() + expire_days * 86400) * 1000)
+        total_bytes = int(total_gb * 1024 ** 3) if total_gb > 0 else 0
+
+        existing = await self._v3_get_client(email)
+        if existing:
+            if inbound_id not in (existing.get("inboundIds") or []):
+                await self._request(
+                    "POST", f"/panel/api/clients/{quote(email, safe='')}/attach",
+                    data={"inboundIds": [inbound_id]},
+                )
+        else:
+            client = {
+                "email": email,
+                "enable": enable,
+                "expiryTime": expire_time,
+                "totalGB": total_bytes,
+                "limitIp": limit_ip,
+                "tgId": _tg_id_int(tg_id),
+                "subId": sub_id or uuid.uuid4().hex,
+            }
+            if flow:
+                client["flow"] = flow
+            await self._request(
+                "POST", "/panel/api/clients/add", data={"client": client, "inboundIds": [inbound_id]}
+            )
+            existing = await self._v3_get_client(email)
+        record = (existing or {}).get("client") or {}
+        secret = record.get("uuid") or record.get("password") or record.get("auth") or ""
+        return {
+            "uuid": str(secret),
+            "email": email,
+            "inbound_id": inbound_id,
+            "expire_time": record.get("expiryTime", expire_time),
+            "total_gb": total_gb,
+            "sub_id": record.get("subId") or sub_id,
         }
 
     async def ensure_lucx_client(
@@ -791,7 +1033,7 @@ class XUIClient(BaseVPNClient):
                     "totalGB": total_gb_bytes,
                     "limitIp": limit_ip,
                     "limitHwid": 0,
-                    "tgId": tg_id,
+                    "tgId": _tg_id_int(tg_id),
                     "subId": sub_id,
                 },
                 "inboundIds": inbound_ids,
@@ -869,36 +1111,99 @@ class XUIClient(BaseVPNClient):
         """
         try:
             inbounds = await self.get_inbounds()
+            result = None
+            seen_rows = set()
             for inbound in inbounds:
-                client_stats = inbound.get("clientStats", [])
-                for stats in client_stats:
-                    if stats.get("email") == email:
-                        return {
-                            "up": stats.get("up", 0),
-                            "down": stats.get("down", 0),
+                for stats in inbound.get("clientStats") or []:
+                    if not email_matches(stats.get("email", ""), email):
+                        continue
+                    # В 3.x одна строка трафика повторяется во всех прикреплённых inbound
+                    row_id = stats.get("id")
+                    if row_id is not None:
+                        if row_id in seen_rows:
+                            continue
+                        seen_rows.add(row_id)
+                    if result is None:
+                        result = {
+                            "up": 0,
+                            "down": 0,
                             "total": stats.get("total", 0),
                             "protocol": inbound.get("protocol", "vless"),
                             "remark": inbound.get("remark", ""),
-                            "expiry_time": stats.get("expiryTime", 0)
+                            "expiry_time": stats.get("expiryTime", 0),
                         }
+                    result["up"] += stats.get("up", 0) or 0
+                    result["down"] += stats.get("down", 0) or 0
+            return result
         except Exception as e:
             logger.warning(f"Ошибка получения статистики клиента {email}: {e}")
         return None
-    
+
+    async def _legacy_delete(self, inbound_id: int, protocol: str, client: Dict[str, Any]) -> None:
+        """delClient в 2.x; последнего клиента inbound панель удалить не даёт — отключаем его."""
+        from urllib.parse import quote
+        key = _legacy_client_key(protocol, client)
+        try:
+            await self._request("POST", f"/panel/api/inbounds/{inbound_id}/delClient/{quote(key, safe='')}")
+        except VPNAPIError as e:
+            if "no client remained" not in str(e).lower():
+                raise
+            disabled = dict(client)
+            disabled["enable"] = False
+            disabled["expiryTime"] = int(time.time() * 1000)
+            await self._request(
+                "POST",
+                f"/panel/api/inbounds/updateClient/{quote(key, safe='')}",
+                data={"id": inbound_id, "settings": json.dumps({"clients": [disabled]})},
+            )
+            logger.warning(
+                f"Клиент {client.get('email')} — последний в inbound {inbound_id}: "
+                f"панель не позволяет удалить, клиент отключён"
+            )
+
     async def delete_client(self, inbound_id: int, client_uuid: str) -> bool:
         """
-        Удаляет клиента из inbound.
+        Удаляет клиента из inbound (на 3.x — detach, а если inbound последний — удаление).
 
         Args:
             inbound_id: ID inbound-подключения
-            client_uuid: UUID клиента
+            client_uuid: UUID/пароль клиента (как сохранён в vpn_keys.client_uuid)
 
         Returns:
-            True при успешном удалении
+            True при успешном удалении (или если клиента уже нет)
         """
-        import urllib.parse
-        encoded_uuid = urllib.parse.quote(client_uuid, safe='')
-        await self._request("POST", f"/panel/api/inbounds/{inbound_id}/delClient/{encoded_uuid}")
+        from urllib.parse import quote
+        target = None
+        protocol = ""
+        for inbound in await self.get_inbounds():
+            if inbound.get('id') != inbound_id:
+                continue
+            protocol = inbound.get('protocol', '')
+            for cl in _as_dict(inbound.get('settings')).get('clients', []):
+                if client_uuid in (cl.get('id'), cl.get('password'), cl.get('auth')):
+                    target = cl
+                    break
+            break
+        if not target:
+            logger.info(f"delete_client: клиента {client_uuid} уже нет в inbound {inbound_id}")
+            return True
+
+        if await self.uses_client_api():
+            email = target.get('email', '')
+            obj = await self._v3_get_client(email)
+            if not obj:
+                return True
+            others = [i for i in (obj.get("inboundIds") or []) if i != inbound_id]
+            if others:
+                await self._request(
+                    "POST", f"/panel/api/clients/{quote(email, safe='')}/detach",
+                    data={"inboundIds": [inbound_id]},
+                )
+            else:
+                await self._request("POST", f"/panel/api/clients/del/{quote(email, safe='')}?keepTraffic=0")
+            return True
+
+        await self._legacy_delete(inbound_id, protocol, target)
         return True
 
     async def delete_clients_by_email_on_server(self, email: str) -> int:
@@ -914,22 +1219,21 @@ class XUIClient(BaseVPNClient):
         Returns:
             Количество фактически удалённых клиентов
         """
+        if await self.uses_client_api():
+            from urllib.parse import quote
+            if not await self._v3_get_client(email):
+                return 0
+            await self._request("POST", f"/panel/api/clients/del/{quote(email, safe='')}?keepTraffic=0")
+            return 1
+
         inbounds = await self.get_inbounds()
         deleted = 0
         for inbound in inbounds:
-            try:
-                settings_raw = inbound.get('settings', '{}')
-                settings = json.loads(settings_raw) if isinstance(settings_raw, str) else settings_raw
-            except (json.JSONDecodeError, TypeError):
-                continue
-            for client in settings.get('clients', []):
-                if client.get('email') != email:
-                    continue
-                cid = client.get('id') or client.get('password')
-                if not cid:
+            for client in _as_dict(inbound.get('settings')).get('clients', []):
+                if not email_matches(client.get('email', ''), email):
                     continue
                 try:
-                    await self.delete_client(inbound['id'], cid)
+                    await self._legacy_delete(inbound['id'], inbound.get('protocol', ''), client)
                     deleted += 1
                 except VPNAPIError as e:
                     logger.warning(
@@ -952,44 +1256,17 @@ class XUIClient(BaseVPNClient):
         Returns:
             Количество обновлённых клиентов
         """
-        import urllib.parse
-        inbounds = await self.get_inbounds()
-        count = 0
-        for inbound in inbounds:
-            try:
-                settings_raw = inbound.get('settings', '{}')
-                settings = json.loads(settings_raw) if isinstance(settings_raw, str) else settings_raw
-            except (json.JSONDecodeError, TypeError):
-                continue
-            for cl in settings.get('clients', []):
-                if cl.get('email') != email:
-                    continue
-                if cl.get('enable', True) == enable:
-                    continue
-                cid = cl.get('id') or cl.get('password')
-                if not cid:
-                    continue
-                # Сохраняем все поля клиента, меняем только enable
-                updated_client = dict(cl)
-                updated_client['enable'] = enable
-                data = {
-                    "id": inbound['id'],
-                    "settings": json.dumps({"clients": [updated_client]}),
-                }
-                try:
-                    encoded = urllib.parse.quote(cid, safe='')
-                    await self._request(
-                        "POST",
-                        f"/panel/api/inbounds/updateClient/{encoded}",
-                        data=data,
-                    )
-                    count += 1
-                except VPNAPIError as e:
-                    action = "включить" if enable else "отключить"
-                    logger.warning(
-                        f"Не удалось {action} клиента {email} в inbound {inbound['id']}: {e}"
-                    )
-        return count
+        def _set_enable(cl: Dict[str, Any]):
+            if bool(cl.get('enable', True)) == enable:
+                return False
+            cl['enable'] = enable
+
+        try:
+            return await self._update_client(email, 0, '', _set_enable)
+        except VPNAPIError as e:
+            action = "включить" if enable else "отключить"
+            logger.warning(f"Не удалось {action} клиента {email}: {e}")
+            return 0
 
     async def get_panel_settings(self, force_refresh: bool = False) -> Optional[Dict[str, Any]]:
         """
@@ -1008,8 +1285,10 @@ class XUIClient(BaseVPNClient):
         """
         if not force_refresh and self._panel_settings is not None:
             return self._panel_settings
+        # 3x-UI 3.x перенесла настройки в /panel/api/setting/all
+        endpoint = "/panel/api/setting/all" if await self.uses_client_api() else "/panel/setting/all"
         try:
-            resp = await self._request("POST", "/panel/setting/all")
+            resp = await self._request("POST", endpoint)
         except Exception as e:
             logger.warning(f"get_panel_settings: запрос не удался: {e}")
             return None
@@ -1101,62 +1380,18 @@ class XUIClient(BaseVPNClient):
     ) -> bool:
         """
         Обновляет лимит трафика существующего клиента.
-        
+
         Args:
             inbound_id: ID inbound-подключения
             client_uuid: UUID клиента
             email: Email/идентификатор клиента
             total_gb: Новый лимит трафика в ГБ (0 = без лимита)
-            
+
         Returns:
             True при успешном обновлении
         """
-        # Получаем текущие данные клиента
-        inbounds = await self.get_inbounds()
-        target_inbound = None
-        target_client = None
-        
-        for inbound in inbounds:
-            if inbound.get('id') == inbound_id:
-                target_inbound = inbound
-                settings = json.loads(inbound.get('settings', '{}'))
-                clients = settings.get('clients', [])
-                
-                for client in clients:
-                    if client.get('id') == client_uuid:
-                        target_client = client
-                        break
-                break
-        
-        if not target_inbound or not target_client:
-            raise VPNAPIError(f"Клиент {email} не найден в inbound {inbound_id}")
-        
-        # Обновляем лимит трафика
-        total_bytes = total_gb * 1024 * 1024 * 1024 if total_gb > 0 else 0
-        target_client['totalGB'] = total_bytes
-        
-        # Формируем данные для обновления
-        settings = json.loads(target_inbound.get('settings', '{}'))
-        update_data = {
-            "id": inbound_id,
-            "settings": json.dumps({
-                "clients": [{
-                    "id": target_client.get('id'),
-                    "email": target_client.get('email'),
-                    "limitIp": target_client.get('limitIp', 1),
-                    "totalGB": total_bytes,
-                    "expiryTime": target_client.get('expiryTime', 0),
-                    "enable": target_client.get('enable', True),
-                    "tgId": target_client.get('tgId', ''),
-                    "subId": target_client.get('subId', ''),
-                    "reset": target_client.get('reset', 0)
-                }]
-            })
-        }
-        
-        import urllib.parse
-        encoded_uuid = urllib.parse.quote(client_uuid, safe='')
-        await self._request("POST", f"/panel/api/inbounds/updateClient/{encoded_uuid}", data=update_data)
+        total_bytes = int(total_gb * 1024 ** 3) if total_gb > 0 else 0
+        await self._update_client(email, inbound_id, client_uuid, lambda cl: cl.update(totalGB=total_bytes))
         logger.info(f"Обновлен лимит трафика клиента {email}: {total_gb} ГБ")
         return True
 
@@ -1164,64 +1399,28 @@ class XUIClient(BaseVPNClient):
         """
         Отключает автопродление (сброс трафика/дней) при наступлении 1-го числа месяца для всех клиентов.
         Устанавливает поле reset = 0 для всех клиентов во всех inbounds.
-        
+
         Returns:
             Количество обновленных клиентов.
         """
+        def _clear_reset(cl: Dict[str, Any]):
+            if not cl.get('reset'):
+                return False
+            cl['reset'] = 0
+
+        emails = set()
+        for inbound in await self.get_inbounds():
+            for client in _as_dict(inbound.get('settings')).get('clients', []):
+                if client.get('reset', 0) and client.get('email'):
+                    emails.add(base_email(client['email']))
+
         updated_count = 0
-        inbounds = await self.get_inbounds()
-        
-        for inbound in inbounds:
-            settings_raw = inbound.get('settings', '{}')
-            settings = json.loads(settings_raw) if isinstance(settings_raw, str) else settings_raw
-            clients = settings.get('clients', [])
-            
-            for client in clients:
-                if client.get('reset', 0) != 0:  # только если reset не 0
-                    
-                    # clientId — это id(uuid) для vless/vmess, password для trojan/shadowsocks
-                    client_id = client.get('id') or client.get('password')
-                    
-                    if client_id:
-                        # Формируем правильную структуру клиента для обновления, сохраняя нужные поля
-                        updated_client = {
-                            "id": client.get('id', ''),
-                            "password": client.get('password', ''),
-                            "flow": client.get('flow', ''),
-                            "email": client.get('email', ''),
-                            "limitIp": client.get('limitIp', 1),
-                            "totalGB": client.get('totalGB', 0),
-                            "expiryTime": client.get('expiryTime', 0),
-                            "enable": client.get('enable', True),
-                            "tgId": client.get('tgId', ''),
-                            "subId": client.get('subId', ''),
-                            "reset": 0  # Сбрасываем reset
-                        }
-                        
-                        # Удаляем пустые поля (важно для разных протоколов)
-                        updated_client = {k: v for k, v in updated_client.items() if v != ''}
-                        
-                        client_data = {
-                            "id": inbound['id'],
-                            "settings": json.dumps({"clients": [updated_client]})
-                        }
-                        
-                        try:
-                            # В 3x-ui мы отправляем POST /panel/api/inbounds/updateClient/:clientId
-                            # А в теле запроса передаем id инбаунда и новый объект clients
-                            import urllib.parse
-                            # Кодируем ID/пароль для URL, чтобы слеши в base64 (Shadowsocks) не ломали HTTP-маршрутизацию
-                            encoded_id = urllib.parse.quote(client_id, safe='')
-                            await self._request(
-                                "POST",
-                                f"/panel/api/inbounds/updateClient/{encoded_id}",
-                                data=client_data
-                            )
-                            updated_count += 1
-                            logger.info(f"Отключено автопродление (reset=0) для клиента {client.get('email', client_id)}")
-                        except Exception as e:
-                            logger.error(f"Ошибка при отключении автопродления для клиента {client.get('email', client_id)}: {e}")
-                            
+        for email in sorted(emails):
+            try:
+                updated_count += await self._update_client(email, 0, '', _clear_reset)
+                logger.info(f"Отключено автопродление (reset=0) для клиента {email}")
+            except Exception as e:
+                logger.error(f"Ошибка при отключении автопродления для клиента {email}: {e}")
         return updated_count
 
     async def update_client_full(
@@ -1230,71 +1429,37 @@ class XUIClient(BaseVPNClient):
         client_uuid: str,
         email: str,
         expiry_time_ms: int,
-        total_gb_bytes: int
+        total_gb_bytes: int,
+        enable: Optional[bool] = None,
     ) -> bool:
         """
         Обновляет ВСЕ параметры клиента на панели данными из нашей БД.
         Единственная функция записи на панель (кроме создания/удаления).
-        
-        Протокольные поля (flow, subId, limitIp, tgId) читаются с панели,
-        но expiryTime и totalGB ВСЕГДА берутся из параметров (из нашей БД).
-        
+
+        Протокольные поля (flow, subId, limitIp, tgId, секреты) сохраняются с панели,
+        expiryTime и totalGB ВСЕГДА берутся из параметров (из нашей БД).
+        Обновляются все клиенты ключа (в режиме subscription — во всех inbound).
+
         Args:
             inbound_id: ID inbound-подключения
             client_uuid: UUID клиента
             email: Email/идентификатор клиента
             expiry_time_ms: Срок действия в миллисекундах (из нашей БД, 0 = бессрочный)
             total_gb_bytes: Лимит трафика в байтах (из нашей БД, 0 = безлимит)
-            
+            enable: Состояние из БД (None — оставить как на панели)
+
         Returns:
             True при успешном обновлении
         """
-        # Читаем текущие данные клиента с панели — только для протокольных полей
-        inbounds = await self.get_inbounds()
-        target_client = None
-        
-        for inbound in inbounds:
-            if inbound.get('id') == inbound_id:
-                settings = json.loads(inbound.get('settings', '{}'))
-                clients = settings.get('clients', [])
-                
-                for client in clients:
-                    if client.get('id') == client_uuid or client.get('password') == client_uuid:
-                        target_client = client
-                        break
-                break
-        
-        if not target_client:
-            raise VPNAPIError(f"Клиент {email} не найден в inbound {inbound_id}")
-        
-        # Формируем данные: expiryTime и totalGB из ПАРАМЕТРОВ (нашей БД),
-        # остальное — из текущих данных клиента на панели
-        updated_client = {
-            "id": target_client.get('id', ''),
-            "password": target_client.get('password', ''),
-            "flow": target_client.get('flow', ''),
-            "email": target_client.get('email', email),
-            "limitIp": target_client.get('limitIp', 1),
-            "totalGB": total_gb_bytes,          # ← Из нашей БД!
-            "expiryTime": expiry_time_ms,        # ← Из нашей БД!
-            "enable": target_client.get('enable', True),
-            "tgId": target_client.get('tgId', ''),
-            "subId": target_client.get('subId', ''),
-            "reset": 0  # Не используем auto-reset панели
-        }
-        
-        # Удаляем пустые строковые поля (для разных протоколов)
-        updated_client = {k: v for k, v in updated_client.items() if v != ''}
-        
-        update_data = {
-            "id": inbound_id,
-            "settings": json.dumps({"clients": [updated_client]})
-        }
-        
-        import urllib.parse
-        encoded_uuid = urllib.parse.quote(client_uuid, safe='')
-        await self._request("POST", f"/panel/api/inbounds/updateClient/{encoded_uuid}", data=update_data)
-        
+        def _apply(cl: Dict[str, Any]):
+            cl['totalGB'] = total_gb_bytes
+            cl['expiryTime'] = expiry_time_ms
+            cl['reset'] = 0  # Не используем auto-reset панели
+            if enable is not None:
+                cl['enable'] = enable
+
+        await self._update_client(email, inbound_id, client_uuid, _apply)
+
         from datetime import datetime
         expiry_str = datetime.fromtimestamp(expiry_time_ms / 1000).strftime('%Y-%m-%d %H:%M') if expiry_time_ms > 0 else '∞'
         limit_str = f"{total_gb_bytes / 1024**3:.1f} ГБ" if total_gb_bytes > 0 else '∞'
@@ -1311,84 +1476,27 @@ class XUIClient(BaseVPNClient):
         """
         Продлевает срок действия клиента на указанное количество дней.
         Если срок уже истек, прибавляет дни к текущему времени.
-        
+
         Args:
             inbound_id: ID inbound-подключения
             client_uuid: UUID клиента
             email: Email/идентификатор клиента
             days: Количество дней для продления
-            
+
         Returns:
             True при успешном обновлении
         """
-        import time
-        
-        # Получаем текущие данные клиента
-        inbounds = await self.get_inbounds()
-        target_inbound = None
-        target_client = None
-        
-        for inbound in inbounds:
-            if inbound.get('id') == inbound_id:
-                target_inbound = inbound
-                settings = json.loads(inbound.get('settings', '{}'))
-                clients = settings.get('clients', [])
-                
-                for client in clients:
-                    if client.get('id') == client_uuid or client.get('password') == client_uuid:
-                        target_client = client
-                        break
-                break
-                
-        if not target_inbound or not target_client:
-            raise VPNAPIError(f"Клиент {email} не найден в inbound {inbound_id}")
-            
-        current_time_ms = int(time.time() * 1000)
-        current_expiry = target_client.get('expiryTime', 0)
-        
-        # Расчет нового времени истечения
         extension_ms = days * 86400 * 1000
-        if current_expiry == 0:
-            # Бесконечный ключ остается бесконечным
-            new_expiry = 0
-        elif current_expiry < current_time_ms:
-            # Если ключ уже истек, прибавляем к текущему моменту
-            new_expiry = current_time_ms + extension_ms
-        else:
-            # Если еще активен, прибавляем к текущему сроку окончания
-            new_expiry = current_expiry + extension_ms
-            
-        target_client['expiryTime'] = new_expiry
-        
-        # Формируем данные для обновления
-        update_data = {
-            "id": inbound_id,
-            "settings": json.dumps({
-                "clients": [{
-                    "id": target_client.get('id', ''),
-                    "password": target_client.get('password', ''),
-                    "flow": target_client.get('flow', ''),
-                    "email": target_client.get('email', ''),
-                    "limitIp": target_client.get('limitIp', 1),
-                    "totalGB": target_client.get('totalGB', 0),
-                    "expiryTime": new_expiry,
-                    "enable": target_client.get('enable', True),
-                    "tgId": target_client.get('tgId', ''),
-                    "subId": target_client.get('subId', ''),
-                    "reset": target_client.get('reset', 0)
-                }]
-            })
-        }
-        
-        # Удаляем пустые поля (важно для разных протоколов, где id или password могут отсутствовать)
-        clients_array = json.loads(update_data["settings"])["clients"][0]
-        clients_array = {k: v for k, v in clients_array.items() if v != ''}
-        update_data["settings"] = json.dumps({"clients": [clients_array]})
-        
-        import urllib.parse
-        encoded_uuid = urllib.parse.quote(client_uuid, safe='')
-        await self._request("POST", f"/panel/api/inbounds/updateClient/{encoded_uuid}", data=update_data)
-        logger.info(f"Продлен ключ клиента {email} на {days} дней. Новый expiry: {new_expiry}")
+
+        def _extend(cl: Dict[str, Any]):
+            now_ms = int(time.time() * 1000)
+            current = cl.get('expiryTime', 0) or 0
+            if current == 0:
+                return False  # бессрочный остаётся бессрочным
+            cl['expiryTime'] = (now_ms if current < now_ms else current) + extension_ms
+
+        await self._update_client(email, inbound_id, client_uuid, _extend)
+        logger.info(f"Продлен ключ клиента {email} на {days} дней")
         return True
 
     async def get_client_config(self, email: str) -> Optional[Dict[str, Any]]:
@@ -1484,7 +1592,7 @@ class XUIClient(BaseVPNClient):
         for url in candidates:
             try:
                 # Важно: Не используем _request, так как это публичный endpoint
-                async with session.get(url, ssl=False) as response:
+                async with session.get(url, ssl=self._ssl_option()) as response:
                     logger.info(f"Sub URL probe: {url} -> {response.status}")
 
                     if response.status == 200:
@@ -1573,24 +1681,35 @@ class XUIClient(BaseVPNClient):
 
     async def reset_client_traffic(self, inbound_id: int, email: str) -> bool:
         """
-        Сбрасывает счётчики трафика (up/down) клиента на панели.
-        
-        Endpoint: POST /panel/api/inbounds/{inbound_id}/resetClientTraffic/{email}
-        
+        Сбрасывает счётчики трафика (up/down) клиента на панели
+        (в режиме subscription — во всех inbound ключа).
+
         Args:
             inbound_id: ID inbound-подключения
             email: Email/идентификатор клиента
-            
+
         Returns:
             True при успешном сбросе
         """
-        import urllib.parse
-        encoded_email = urllib.parse.quote(email, safe='')
-        result = await self._request(
-            "POST",
-            f"/panel/api/inbounds/{inbound_id}/resetClientTraffic/{encoded_email}"
-        )
-        logger.info(f"Сброшен трафик клиента {email} (inbound {inbound_id})")
+        from urllib.parse import quote
+        if await self.uses_client_api():
+            await self._request("POST", f"/panel/api/clients/resetTraffic/{quote(email, safe='')}")
+            logger.info(f"Сброшен трафик клиента {email}")
+            return True
+
+        targets = []
+        for inbound in await self.get_inbounds():
+            for cl in _as_dict(inbound.get('settings')).get('clients', []):
+                if email_matches(cl.get('email', ''), email):
+                    targets.append((inbound['id'], cl['email']))
+        if not targets:
+            targets = [(inbound_id, email)]
+        for target_inbound, target_email in targets:
+            await self._request(
+                "POST",
+                f"/panel/api/inbounds/{target_inbound}/resetClientTraffic/{quote(target_email, safe='')}"
+            )
+        logger.info(f"Сброшен трафик клиента {email} ({len(targets)} inbound)")
         return True
 
     async def update_client_limit(
@@ -1602,66 +1721,18 @@ class XUIClient(BaseVPNClient):
     ) -> bool:
         """
         Обновляет лимит трафика (totalGB) клиента на панели.
-        
+
         Args:
             inbound_id: ID inbound-подключения
             client_uuid: UUID клиента
             email: Email/идентификатор клиента
             total_gb_bytes: Новый лимит в байтах
-            
+
         Returns:
             True при успешном обновлении
         """
-        # Получаем текущие данные клиента
-        inbounds = await self.get_inbounds()
-        target_client = None
-        
-        for inbound in inbounds:
-            if inbound.get('id') == inbound_id:
-                settings = json.loads(inbound.get('settings', '{}'))
-                clients = settings.get('clients', [])
-                
-                for client in clients:
-                    if client.get('id') == client_uuid or client.get('password') == client_uuid:
-                        target_client = client
-                        break
-                break
-        
-        if not target_client:
-            raise VPNAPIError(f"Клиент {email} не найден в inbound {inbound_id}")
-        
-        # Обновляем totalGB
-        target_client['totalGB'] = total_gb_bytes
-        
-        # Формируем данные для обновления
-        updated_client = {
-            "id": target_client.get('id', ''),
-            "password": target_client.get('password', ''),
-            "flow": target_client.get('flow', ''),
-            "email": target_client.get('email', ''),
-            "limitIp": target_client.get('limitIp', 1),
-            "totalGB": total_gb_bytes,
-            "expiryTime": target_client.get('expiryTime', 0),
-            "enable": target_client.get('enable', True),
-            "tgId": target_client.get('tgId', ''),
-            "subId": target_client.get('subId', ''),
-            "reset": target_client.get('reset', 0)
-        }
-        
-        # Удаляем пустые строковые поля (важно для разных протоколов)
-        updated_client = {k: v for k, v in updated_client.items() if v != ''}
-        
-        update_data = {
-            "id": inbound_id,
-            "settings": json.dumps({"clients": [updated_client]})
-        }
-        
-        import urllib.parse
-        encoded_uuid = urllib.parse.quote(client_uuid, safe='')
-        await self._request("POST", f"/panel/api/inbounds/updateClient/{encoded_uuid}", data=update_data)
-        
-        limit_gb = total_gb_bytes / (1024**3)
-        logger.info(f"Обновлён лимит клиента {email}: {limit_gb:.1f} ГБ")
+        await self._update_client(email, inbound_id, client_uuid, lambda cl: cl.update(totalGB=total_gb_bytes))
+        logger.info(f"Обновлён лимит клиента {email}: {total_gb_bytes / (1024**3):.1f} ГБ")
         return True
 
     async def close(self):

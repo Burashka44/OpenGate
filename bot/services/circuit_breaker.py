@@ -21,7 +21,10 @@ def record_success(server_id: int) -> None:
 
 
 def record_failure(server_id: int) -> None:
-    fails, _ = _state.get(server_id, (0, 0.0))
+    fails, open_until = _state.get(server_id, (0, 0.0))
+    if open_until and time.time() < open_until:
+        # Отказ assert_closed тоже приходит сюда — не сбрасываем открытое окно
+        return
     fails += 1
     open_until = 0.0
     if fails >= FAILURE_THRESHOLD:

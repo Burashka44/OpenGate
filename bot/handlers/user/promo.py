@@ -38,7 +38,16 @@ def _promo_cancel_kb():
 
 async def _activate_and_reply(message: Message, user_db_id: int, code: str, edit: bool = False):
     """Активирует код и отправляет результат пользователю."""
-    from bot.services.billing import apply_promo_effect
+    from bot.services.billing import apply_promo_effect, days_promo_without_key
+
+    if days_promo_without_key(user_db_id, code):
+        await safe_edit_or_send(
+            message,
+            "❌ Промокод на дни продлевает активный ключ, а его нет. Код не списан.",
+            reply_markup=_promo_result_kb(),
+            force_new=not edit,
+        )
+        return
 
     # activate_promo сериализует себя через BEGIN IMMEDIATE;
     # apply_promo_effect сам берёт user_locks для balance (не оборачивать снаружи — Lock не reentrant).

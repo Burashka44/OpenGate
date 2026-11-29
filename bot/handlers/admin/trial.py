@@ -70,10 +70,11 @@ async def show_trial_menu(callback: CallbackQuery):
 # ============================================================================
 
 @router.callback_query(F.data == "admin_trial")
-async def admin_trial_menu(callback: CallbackQuery):
+async def admin_trial_menu(callback: CallbackQuery, state: FSMContext):
     """Показывает меню управления пробной подпиской."""
     if not is_admin(callback.from_user.id):
         return
+    await state.clear()
     await show_trial_menu(callback)
 
 

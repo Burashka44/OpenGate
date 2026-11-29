@@ -35,6 +35,7 @@ OPS_SETTINGS = {
     'trial_channel_id':             ('Канал для trial-гейта (@channel или -100…)', 'str'),
     'trial_channel_link':           ('Ссылка на канал для trial-гейта', 'str'),
     'link_reset_cooldown_hours':    ('Кулдаун сброса ссылки (часы)', 'int'),
+    'panel_ssl_verify':             ('Проверять TLS-сертификат панелей', 'bool'),
 }
 
 

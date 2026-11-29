@@ -27,6 +27,7 @@ from database.requests import (
     update_referral_stat
 )
 from bot.services.exchange_rate import get_usd_rub_rate
+from bot.services.http_utils import DEFAULT_CLIENT_TIMEOUT
 
 logger = logging.getLogger(__name__)
 
@@ -232,8 +233,10 @@ async def process_payment_order(order_id: str) -> Tuple[bool, str, Optional[Dict
                 push_key_to_panel, restore_traffic_limit_in_db,
                 ensure_subscription_keys_on_server,
             )
-            from database.requests import get_vpn_key_by_id
+            from database.requests import get_vpn_key_by_id, set_key_tariff
             try:
+                if order.get('tariff_id'):
+                    set_key_tariff(order['vpn_key_id'], order['tariff_id'])
                 restore_traffic_limit_in_db(order['vpn_key_id'])
                 await push_key_to_panel(order['vpn_key_id'], reset_traffic=True)
                 _renewed_key = get_vpn_key_by_id(order['vpn_key_id'])
@@ -393,7 +396,7 @@ async def notify_payment_once(bot, order: Dict[str, Any], text: str) -> None:
         # Новый ключ (черновик) — конфиг только из user handler
         from database.requests import get_vpn_key_by_id
         key = get_vpn_key_by_id(key_id) if key_id else None
-        if key and not key.get('host_server_id') and not key.get('client_uuid'):
+        if key and not key.get('server_id') and not key.get('client_uuid'):
             rows.insert(0, [
                 InlineKeyboardButton(
                     text="⚙️ Настроить ключ",
@@ -408,6 +411,26 @@ async def notify_payment_once(bot, order: Dict[str, Any], text: str) -> None:
         )
     except Exception as e:
         logger.warning(f"notify_payment_once({order_id}): {e}")
+
+
+async def complete_webhook_payment(bot, order_id: str) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
+    """
+    Полный post-pay для серверных подтверждений (вебхуки, outbox):
+    выдача + списание balance_to_deduct → рефералка → уведомление → алерт админам.
+    Каждый шаг идемпотентен, поэтому повтор вебхука безопасен.
+    """
+    success, text, order = await fulfill_paid_order(order_id)
+    if not (success and order):
+        return success, text, order
+    await pay_referral_once(order)
+    if bot:
+        await notify_payment_once(bot, order, text)
+        try:
+            from bot.services.alerts import send_payment_alert
+            await send_payment_alert(bot, order)
+        except Exception as e:
+            logger.debug(f"complete_webhook_payment({order_id}): алерт не отправлен: {e}")
+    return success, text, order
 
 
 async def process_crypto_payment(start_param: str, user_id: Optional[int] = None) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
@@ -633,7 +656,7 @@ async def create_yookassa_qr_payment(
         "Content-Type": "application/json"
     }
 
-    async with aiohttp.ClientSession() as session:
+    async with aiohttp.ClientSession(timeout=DEFAULT_CLIENT_TIMEOUT) as session:
         async with session.post(
             YOOKASSA_API_URL,
             json=payload,
@@ -709,7 +732,7 @@ async def check_yookassa_payment_status(yookassa_payment_id: str) -> str:
 
     url = f"{YOOKASSA_API_URL}/{yookassa_payment_id}"
 
-    async with aiohttp.ClientSession() as session:
+    async with aiohttp.ClientSession(timeout=DEFAULT_CLIENT_TIMEOUT) as session:
         async with session.get(url, headers=headers) as response:
             data = await response.json()
 
@@ -778,7 +801,7 @@ async def create_wata_payment(
 
     url = f"{WATA_API_URL}/links/"
 
-    async with aiohttp.ClientSession() as session:
+    async with aiohttp.ClientSession(timeout=DEFAULT_CLIENT_TIMEOUT) as session:
         async with session.post(url, json=payload, headers=headers) as response:
             try:
                 data = await response.json()
@@ -857,7 +880,7 @@ async def check_wata_payment_status(order_id: str) -> str:
     url = f"{WATA_API_URL}/transactions/"
     params = {"orderId": order_id}
 
-    async with aiohttp.ClientSession() as session:
+    async with aiohttp.ClientSession(timeout=DEFAULT_CLIENT_TIMEOUT) as session:
         async with session.get(url, params=params, headers=headers) as response:
             try:
                 data = await response.json()
@@ -951,7 +974,7 @@ async def create_platega_payment(
 
     url = f"{PLATEGA_API_URL}/transaction/process"
 
-    async with aiohttp.ClientSession() as session:
+    async with aiohttp.ClientSession(timeout=DEFAULT_CLIENT_TIMEOUT) as session:
         async with session.post(url, json=payload, headers=headers) as response:
             try:
                 data = await response.json()
@@ -1039,7 +1062,7 @@ async def check_platega_payment_status(transaction_id: str) -> str:
 
     url = f"{PLATEGA_API_URL}/transaction/{transaction_id}"
 
-    async with aiohttp.ClientSession() as session:
+    async with aiohttp.ClientSession(timeout=DEFAULT_CLIENT_TIMEOUT) as session:
         async with session.get(url, headers=headers) as response:
             try:
                 data = await response.json()
@@ -1129,7 +1152,7 @@ async def create_cardlink_payment(
 
     url = f"{CARDLINK_API_URL}/api/v1/bill/create"
 
-    async with aiohttp.ClientSession() as session:
+    async with aiohttp.ClientSession(timeout=DEFAULT_CLIENT_TIMEOUT) as session:
         async with session.post(url, data=form, headers=headers) as response:
             try:
                 data = await response.json(content_type=None)
@@ -1239,7 +1262,7 @@ async def check_cardlink_payment_status(bill_id: str) -> str:
     url = f"{CARDLINK_API_URL}/api/v1/bill/status"
     params = {"id": bill_id}
 
-    async with aiohttp.ClientSession() as session:
+    async with aiohttp.ClientSession(timeout=DEFAULT_CLIENT_TIMEOUT) as session:
         async with session.get(url, params=params, headers=headers) as response:
             try:
                 data = await response.json(content_type=None)
@@ -1324,7 +1347,7 @@ async def create_cryptobot_invoice(
 
     headers = {"Crypto-Pay-API-Token": token}
 
-    async with aiohttp.ClientSession() as session:
+    async with aiohttp.ClientSession(timeout=DEFAULT_CLIENT_TIMEOUT) as session:
         async with session.post(
             f"{CRYPTOBOT_API_URL}/createInvoice", json=payload, headers=headers
         ) as response:
@@ -1379,7 +1402,7 @@ async def check_cryptobot_invoice_status(invoice_id: str) -> str:
     headers = {"Crypto-Pay-API-Token": token}
     params = {"invoice_ids": str(invoice_id)}
 
-    async with aiohttp.ClientSession() as session:
+    async with aiohttp.ClientSession(timeout=DEFAULT_CLIENT_TIMEOUT) as session:
         async with session.get(
             f"{CRYPTOBOT_API_URL}/getInvoices", params=params, headers=headers
         ) as response:
@@ -1431,7 +1454,7 @@ async def _heleket_request(endpoint: str, payload: Dict[str, Any]) -> Dict[str, 
         "Content-Type": "application/json",
     }
 
-    async with aiohttp.ClientSession() as session:
+    async with aiohttp.ClientSession(timeout=DEFAULT_CLIENT_TIMEOUT) as session:
         async with session.post(
             f"{HELEKET_API_URL}/{endpoint}", data=payload_json, headers=headers
         ) as response:
@@ -1522,6 +1545,17 @@ async def check_heleket_payment_status(invoice_uuid: str) -> str:
 # ============================================================================
 # ПРОМОКОДЫ
 # ============================================================================
+
+def days_promo_without_key(user_id: int, code: str) -> bool:
+    """Промокод на дни нельзя активировать без ключа: иначе активация сгорает впустую."""
+    from database.db_promos import get_promo_by_code
+    from database.db_keys import user_has_active_key
+
+    promo = get_promo_by_code((code or '').strip())
+    if not promo or not promo.get('is_active') or promo.get('promo_type') != 'days':
+        return False
+    return not user_has_active_key(user_id)
+
 
 async def apply_promo_effect(user_id: int, promo: Dict[str, Any]) -> str:
     """

@@ -111,6 +111,7 @@ class BaseVPNClient(abc.ABC):
         email: str,
         expiry_time_ms: int,
         total_gb_bytes: int,
+        enable: Optional[bool] = None,
     ) -> bool:
         pass
 

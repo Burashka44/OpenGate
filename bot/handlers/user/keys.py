@@ -12,6 +12,7 @@ from database.requests import get_or_create_user, is_user_banned, get_all_server
 from bot.keyboards.user import main_menu_kb
 from bot.states.user_states import RenameKey, ReplaceKey
 from bot.utils.text import escape_html, safe_edit_or_send
+from bot.services.alerts import format_payment_amount
 
 logger = logging.getLogger(__name__)
 
@@ -155,12 +156,7 @@ async def show_key_details(telegram_id: int, key_id: int, message, is_callback: 
         for p in payments:
             date = p['paid_at'][:10] if p['paid_at'] else '—'
             tariff = escape_html(p.get('tariff_name') or 'Тариф')
-            amount_val = p['amount_cents'] / 100
-            amount_str = f'{amount_val:g}'.replace('.', ',')
-            if p['payment_type'] == 'stars':
-                amount = f"{p['amount_stars']} ⭐"
-            else:
-                amount = f'${amount_str}'
+            amount = format_payment_amount(p)
             lines.append(f'   • {date}: {tariff} ({amount})')
     msg_text = '\n'.join(lines)
 
@@ -348,6 +344,10 @@ async def key_replace_start_handler(callback: CallbackQuery, state: FSMContext):
     if not key['is_active']:
         await callback.answer('⏳ Срок действия ключа истёк.\nПродлите его перед заменой.', show_alert=True)
         return
+    from database.db_keys import is_traffic_exhausted
+    if is_traffic_exhausted(key):
+        await callback.answer('📊 Трафик ключа исчерпан.\nПродлите его перед заменой.', show_alert=True)
+        return
     tariff_id = key.get('tariff_id')
     servers = get_servers_for_key(tariff_id) if tariff_id else get_active_servers()
     if not servers:
@@ -364,10 +364,19 @@ async def key_replace_server_handler(callback: CallbackQuery, state: FSMContext)
     from database.requests import get_server_by_id, get_key_details_for_user
     from bot.services.vpn_api import get_client, VPNAPIError, is_subscription_mode
     from bot.keyboards.user import replace_inbound_list_kb, replace_confirm_kb
+    from bot.utils.groups import get_servers_for_key
+    from database.requests import get_active_servers
     server_id = int(callback.data.split(':')[1])
     server = get_server_by_id(server_id)
-    if not server:
+    data = await state.get_data()
+    key = get_key_details_for_user(data.get('replace_key_id'), callback.from_user.id)
+    if not server or not key:
         await callback.answer('Сервер не найден', show_alert=True)
+        return
+    tariff_id = key.get('tariff_id')
+    allowed = get_servers_for_key(tariff_id) if tariff_id else get_active_servers()
+    if server_id not in {s['id'] for s in allowed}:
+        await callback.answer('❌ Сервер недоступен для этого ключа', show_alert=True)
         return
     await state.update_data(replace_server_id=server_id)
 
@@ -414,6 +423,7 @@ async def key_replace_server_handler(callback: CallbackQuery, state: FSMContext)
         await safe_edit_or_send(callback.message, f"🖥️ <b>Сервер:</b> {escape_html(server['name'])}\n\nВыберите протокол:", reply_markup=replace_inbound_list_kb(inbounds, key_id))
     except VPNAPIError as e:
         await callback.answer(f'❌ Ошибка подключения: {e}', show_alert=True)
+        return
     await callback.answer()
 
 @router.callback_query(ReplaceKey.users_inbound, F.data.startswith('replace_inbound:'))
@@ -428,15 +438,23 @@ async def key_replace_inbound_handler(callback: CallbackQuery, state: FSMContext
     server_id = data.get('replace_server_id')
     key = get_key_details_for_user(key_id, callback.from_user.id)
     server = get_server_by_id(server_id)
+    if not key or not server:
+        await state.clear()
+        await callback.answer('❌ Ошибка данных, начните замену заново', show_alert=True)
+        return
     await state.set_state(ReplaceKey.confirm)
     await safe_edit_or_send(callback.message, f"⚠️ <b>Подтверждение замены</b>\n\nКлюч: <b>{escape_html(key['display_name'])}</b>\nНовый сервер: <b>{escape_html(server['name'])}</b>\n\nСтарый ключ будет удалён и перестанет работать.\nВам нужно будет обновить настройки в приложении.\n\nВы уверены?", reply_markup=replace_confirm_kb(key_id))
     await callback.answer()
 
+_replacing_keys: set = set()
+
+
 @router.callback_query(ReplaceKey.confirm, F.data == 'replace_confirm')
 async def key_replace_execute(callback: CallbackQuery, state: FSMContext):
-    """Выполнение замены ключа."""
+    """Выполнение замены ключа: сначала новый клиент, затем удаление старого."""
     from database.requests import get_key_details_for_user, get_server_by_id, update_vpn_key_connection
-    from bot.services.vpn_api import get_client, VPNAPIError, is_subscription_mode
+    from database.db_keys import is_traffic_exhausted
+    from bot.services.vpn_api import get_client, is_subscription_mode
     from bot.handlers.admin.users_keys import generate_unique_email
     from bot.utils.key_sender import send_key_with_qr
     from bot.keyboards.user import key_issued_kb
@@ -446,42 +464,26 @@ async def key_replace_execute(callback: CallbackQuery, state: FSMContext):
     new_server_id = data.get('replace_server_id')
     new_inbound_id = data.get('replace_inbound_id')  # None в subscription
     telegram_id = callback.from_user.id
+    if key_id in _replacing_keys:
+        await callback.answer('⏳ Замена уже выполняется', show_alert=True)
+        return
     current_key = get_key_details_for_user(key_id, telegram_id)
     new_server_data = get_server_by_id(new_server_id)
     if not current_key or not new_server_data:
         await callback.answer('❌ Ошибка данных', show_alert=True)
         return
+    if not current_key.get('is_active') or is_traffic_exhausted(current_key):
+        await state.clear()
+        await callback.answer('⏳ Ключ неактивен или трафик исчерпан.\nПродлите его перед заменой.', show_alert=True)
+        return
+    _replacing_keys.add(key_id)
     await safe_edit_or_send(callback.message, '⏳ Выполняется замена ключа...')
 
     subscription_mode = is_subscription_mode()
     old_had_sub = bool(current_key.get('sub_id'))
-    is_same_server = current_key.get('server_id') == new_server_id
 
     try:
-        # === 1. Удаление старого ===
-        if current_key.get('server_id') and current_key.get('server_active') and current_key.get('panel_email'):
-            try:
-                old_client = await get_client(current_key['server_id'])
-                if old_had_sub or subscription_mode:
-                    # Удаляем всех клиентов с этим email на старом сервере
-                    deleted = await old_client.delete_clients_by_email_on_server(current_key['panel_email'])
-                    logger.info(
-                        f"Старый ключ {key_id}: удалено {deleted} клиентов с email "
-                        f"{current_key['panel_email']} на сервере {current_key['server_id']}"
-                    )
-                else:
-                    await old_client.delete_client(current_key['panel_inbound_id'], current_key['client_uuid'])
-                    logger.info(f"Старый ключ {key_id} успешно удалён (uuid: {current_key['client_uuid']})")
-            except Exception as e:
-                error_msg = str(e)
-                logger.warning(f'Ошибка удаления старого ключа {key_id}: {error_msg}')
-                if is_same_server and not (old_had_sub or subscription_mode):
-                    if 'not found' in error_msg.lower() or 'не найден' in error_msg.lower() or 'no client remained' in error_msg.lower():
-                        logger.info('Ключ не найден на сервере, считаем удаленным.')
-                    else:
-                        raise VPNAPIError(f'Не удалось удалить старый ключ: {error_msg}. Замена отменена во избежание дублей.')
-
-        # === 2. Подсчёт остатков ===
+        # === 1. Остатки трафика и срока ===
         new_client = await get_client(new_server_id)
         user_fake_dict = {'telegram_id': telegram_id, 'username': current_key.get('username')}
         new_email = generate_unique_email(user_fake_dict)
@@ -489,20 +491,19 @@ async def key_replace_execute(callback: CallbackQuery, state: FSMContext):
         traffic_used = current_key.get('traffic_used', 0) or 0
         if traffic_limit > 0:
             remaining_bytes = max(0, traffic_limit - traffic_used)
-            limit_gb = max(1, int(remaining_bytes / 1024 ** 3))
+            limit_gb = remaining_bytes / 1024 ** 3
         else:
             remaining_bytes = 0
             limit_gb = 0
         expires_at = datetime.fromisoformat(current_key['expires_at'])
-        now = datetime.now()
-        delta = expires_at - now
+        delta = expires_at - datetime.now()
         days_left = delta.days
         if delta.seconds > 0:
             days_left += 1
         if days_left < 1:
             days_left = 1
 
-        # === 3. Создание нового ===
+        # === 2. Создание нового (старый пока работает) ===
         if subscription_mode:
             inbounds = await new_client.get_inbounds()
             if not inbounds:
@@ -529,6 +530,8 @@ async def key_replace_execute(callback: CallbackQuery, state: FSMContext):
                         f"в inbound {inb['id']}: {e}"
                     )
             if not first_uuid or created == 0:
+                if created:
+                    await new_client.delete_clients_by_email_on_server(new_email)
                 raise RuntimeError('Не удалось создать ни одного клиента на новом сервере')
             update_vpn_key_connection(
                 key_id=key_id, server_id=new_server_id,
@@ -542,30 +545,51 @@ async def key_replace_execute(callback: CallbackQuery, state: FSMContext):
                 total_gb=limit_gb, expire_days=days_left,
                 limit_ip=1, enable=True, tg_id=str(telegram_id), flow=flow,
             )
-            new_uuid = res['uuid']
             # Очищаем sub_id (теперь это keys-mode ключ)
             update_vpn_key_connection(
                 key_id=key_id, server_id=new_server_id,
                 panel_inbound_id=new_inbound_id, panel_email=new_email,
-                client_uuid=new_uuid, sub_id=None,
+                client_uuid=res['uuid'], sub_id=None,
             )
 
-        # === 4. Перенос трафика ===
+        # === 3. Остаток трафика становится лимитом нового клиента ===
         if traffic_limit > 0:
-            from database.requests import bulk_update_traffic
-            bulk_update_traffic([(traffic_used, key_id)])
+            from database.requests import bulk_update_traffic, update_key_traffic_limit
+            update_key_traffic_limit(key_id, remaining_bytes)
+            bulk_update_traffic([(0, key_id)])
             logger.info(
-                f'Перенос трафика ключа {key_id}: остаток {remaining_bytes / 1024 ** 3:.1f} ГБ, '
-                f'полный тариф {traffic_limit / 1024 ** 3:.1f} ГБ, '
-                f'использовано {traffic_used / 1024 ** 3:.1f} ГБ'
+                f'Перенос трафика ключа {key_id}: остаток {remaining_bytes / 1024 ** 3:.2f} ГБ '
+                f'из {traffic_limit / 1024 ** 3:.1f} ГБ'
             )
+
+        # === 4. Удаление старого (новый уже в БД) ===
+        if current_key.get('server_id') and current_key.get('server_active') and current_key.get('panel_email'):
+            try:
+                old_client = await get_client(current_key['server_id'])
+                if old_had_sub or subscription_mode:
+                    deleted = await old_client.delete_clients_by_email_on_server(current_key['panel_email'])
+                    logger.info(
+                        f"Старый ключ {key_id}: удалено {deleted} клиентов с email "
+                        f"{current_key['panel_email']} на сервере {current_key['server_id']}"
+                    )
+                else:
+                    await old_client.delete_client(current_key['panel_inbound_id'], current_key['client_uuid'])
+                    logger.info(f"Старый ключ {key_id} удалён (uuid: {current_key['client_uuid']})")
+            except Exception as e:
+                logger.error(
+                    f"Замена ключа {key_id}: новый клиент создан, но старый "
+                    f"({current_key['panel_email']} на сервере {current_key['server_id']}) "
+                    f"не удалён: {e}. Удалите вручную."
+                )
 
         await state.clear()
         updated_key = get_key_details_for_user(key_id, telegram_id)
         await send_key_with_qr(callback, updated_key, key_issued_kb(), is_new=True)
     except Exception as e:
         logger.error(f'Ошибка при замене ключа (user={callback.from_user.id}, key={key_id}): {e}')
-        await safe_edit_or_send(callback.message, '❌ Произошла ошибка при замене ключа.\n\nПопробуйте позже или обратитесь в поддержку.')
+        await safe_edit_or_send(callback.message, '❌ Произошла ошибка при замене ключа. Старый ключ продолжает работать.\n\nПопробуйте позже или обратитесь в поддержку.')
+    finally:
+        _replacing_keys.discard(key_id)
 
 @router.callback_query(F.data.startswith('key_rename:'))
 async def key_rename_start_handler(callback: CallbackQuery, state: FSMContext):

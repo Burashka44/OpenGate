@@ -11,7 +11,7 @@ import logging
 from aiogram import Router, F, Bot
 from aiogram.types import Message, CallbackQuery
 from aiogram.fsm.context import FSMContext
-from aiogram.exceptions import TelegramForbiddenError, TelegramBadRequest
+from aiogram.exceptions import TelegramRetryAfter, TelegramForbiddenError, TelegramBadRequest
 
 from config import ADMIN_IDS
 from database.requests import (
@@ -160,9 +160,9 @@ async def broadcast_save_message(message: Message, state: FSMContext):
     
     if message.photo:
         photo_file_id = message.photo[-1].file_id
-        text = get_message_text_for_storage(message, 'markdown')
+        text = get_message_text_for_storage(message, 'html')
     elif message.text:
-        text = get_message_text_for_storage(message, 'markdown')
+        text = get_message_text_for_storage(message, 'html')
     else:
         await safe_edit_or_send(message,
             "❌ Поддерживаются только текст или фото с подписью.",
@@ -371,48 +371,51 @@ async def broadcast_confirm(callback: CallbackQuery, bot: Bot):
     
     text = msg_data.get('text', '')
     photo_file_id = msg_data.get('photo_file_id')
-    
-    for i, user_id in enumerate(user_ids):
-        try:
-            if photo_file_id:
-                await bot.send_photo(
-                    chat_id=user_id,
-                    photo=photo_file_id,
-                    caption=text
-                )
-            else:
-                await bot.send_message(
-                    chat_id=user_id,
-                    text=text
-                )
-            sent += 1
-        except TelegramForbiddenError:
-            # Пользователь заблокировал бота
-            blocked += 1
-        except TelegramBadRequest as e:
-            logger.warning(f"Ошибка отправки {user_id}: {e}")
-            errors += 1
-        except Exception as e:
-            logger.error(f"Неожиданная ошибка отправки {user_id}: {e}")
-            errors += 1
-        
-        # Обновляем прогресс каждые 10 сообщений
-        if (i + 1) % 10 == 0 or (i + 1) == total:
-            try:
-                await safe_edit_or_send(callback.message, 
-                    f"📤 <b>Рассылка в процессе...</b>\n\n"
-                    f"Отправлено: {sent}/{total}\n"
-                    f"🚫 Заблокировали бота: {blocked}\n"
-                    f"⚠️ Ошибки: {errors}"
-                )
-            except TelegramBadRequest:
-                pass  # Сообщение не изменилось
-        
-        # Задержка между сообщениями
-        await asyncio.sleep(0.5)
-    
-    # Сбрасываем флаг
-    set_broadcast_in_progress(False)
+
+    async def _send(chat_id: int) -> None:
+        if photo_file_id:
+            await bot.send_photo(chat_id=chat_id, photo=photo_file_id, caption=text, parse_mode='HTML')
+        else:
+            await bot.send_message(chat_id=chat_id, text=text, parse_mode='HTML')
+
+    try:
+        for i, user_id in enumerate(user_ids):
+            for attempt in range(3):
+                try:
+                    await _send(user_id)
+                    sent += 1
+                except TelegramRetryAfter as e:
+                    if attempt < 2:
+                        await asyncio.sleep(float(e.retry_after or 5) + 1)
+                        continue
+                    errors += 1
+                except TelegramForbiddenError:
+                    # Пользователь заблокировал бота
+                    blocked += 1
+                except TelegramBadRequest as e:
+                    logger.warning(f"Ошибка отправки {user_id}: {e}")
+                    errors += 1
+                except Exception as e:
+                    logger.error(f"Неожиданная ошибка отправки {user_id}: {e}")
+                    errors += 1
+                break
+            
+            # Обновляем прогресс каждые 10 сообщений
+            if (i + 1) % 10 == 0 or (i + 1) == total:
+                try:
+                    await safe_edit_or_send(callback.message, 
+                        f"📤 <b>Рассылка в процессе...</b>\n\n"
+                        f"Отправлено: {sent}/{total}\n"
+                        f"🚫 Заблокировали бота: {blocked}\n"
+                        f"⚠️ Ошибки: {errors}"
+                    )
+                except Exception:
+                    pass  # прогресс не критичен
+            
+            # Задержка между сообщениями
+            await asyncio.sleep(0.5)
+    finally:
+        set_broadcast_in_progress(False)
     
     # Итоговый отчёт
     await safe_edit_or_send(callback.message, 
@@ -434,6 +437,7 @@ async def broadcast_notifications(callback: CallbackQuery, state: FSMContext):
     if not is_admin(callback.from_user.id):
         await callback.answer("⛔ Доступ запрещён", show_alert=True)
         return
+    await state.clear()
     
     days = int(get_setting('notification_days', '3'))
     

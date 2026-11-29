@@ -122,7 +122,7 @@ def _format_user_card(user: dict) -> tuple[str, any]:
                     status = '🟢'
             except Exception:
                 status = '🔑'
-            lines.append(f'  {status} <code>{key_name}</code> (до {expires})')
+            lines.append(f'  {status} <code>{escape_html(key_name)}</code> (до {expires})')
     else:
         lines.append('🔑 _VPN-ключей нет_')
     payment_stats = get_user_payments_stats(user['id'])

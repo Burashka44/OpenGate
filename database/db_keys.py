@@ -25,6 +25,8 @@ __all__ = [
     'update_key_notified_pct',
     'reset_key_traffic_notification',
     'update_key_traffic_limit',
+    'set_key_tariff',
+    'user_has_active_key',
     'update_vpn_key_config',
     'update_vpn_key_sub_id',
     'delete_vpn_key',
@@ -429,6 +431,12 @@ def update_key_traffic_limit(key_id: int, traffic_limit_bytes: int) -> None:
             UPDATE vpn_keys SET traffic_limit = ? WHERE id = ?
         """, (traffic_limit_bytes, key_id))
 
+
+def set_key_tariff(key_id: int, tariff_id: int) -> None:
+    """Привязывает ключ к тарифу (при продлении другим тарифом)."""
+    with get_db() as conn:
+        conn.execute("UPDATE vpn_keys SET tariff_id = ? WHERE id = ?", (tariff_id, key_id))
+
 def update_vpn_key_config(
     key_id: int,
     server_id: int,
@@ -689,6 +697,16 @@ def update_key_custom_name(key_id: int, telegram_id: int, new_name: str) -> bool
         """, (new_name or None, key_id))
         logger.info(f"Ключ {key_id}: переименован в '{new_name}'")
         return True
+
+def user_has_active_key(user_id: int) -> bool:
+    """Есть ключ, срок которого ещё не истёк."""
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT 1 FROM vpn_keys WHERE user_id = ? AND expires_at > datetime('now') LIMIT 1",
+            (user_id,),
+        ).fetchone()
+        return row is not None
+
 
 def add_days_to_first_active_key(user_id: int, days: int) -> Optional[int]:
     """

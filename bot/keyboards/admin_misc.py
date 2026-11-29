@@ -62,7 +62,7 @@ def admin_logs_menu_kb() -> InlineKeyboardMarkup:
 def stop_bot_confirm_kb() -> InlineKeyboardMarkup:
     """Клавиатура подтверждения остановки бота."""
     builder = InlineKeyboardBuilder()
-    builder.row(InlineKeyboardButton(text='✅ Точно остановить', callback_data='admin_stop_bot_confirm'))
+    builder.row(InlineKeyboardButton(text='✅ Перезапустить', callback_data='admin_stop_bot_confirm'))
     builder.row(InlineKeyboardButton(text='❌ Отмена', callback_data='admin_bot_settings'))
     return builder.as_markup()
 

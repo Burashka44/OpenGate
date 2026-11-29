@@ -178,20 +178,17 @@ async def pay_with_balance_handler(callback: CallbackQuery, state: FSMContext):
         get_or_create_user, create_initial_vpn_key, extend_vpn_key,
         create_pending_order_from_tariff, complete_order, update_payment_key_id,
         add_to_balance, mark_order_fulfilled, consume_user_discount,
-        get_key_details_for_user, get_vpn_key_by_id, delete_vpn_key,
+        get_key_details_for_user, get_vpn_key_by_id, delete_vpn_key, set_key_tariff,
     )
     from database.connection import get_db
     from bot.services.billing import get_discounted_tariff
     from bot.services.user_locks import user_locks
     from bot.services.vpn_api import push_key_to_panel, restore_traffic_limit_in_db
     data = await state.get_data()
-    tariff_id = data.get('tariff_id')
-    key_id = data.get('key_id')
     parts = callback.data.split(':')
-    if not tariff_id:
-        tariff_id = int(parts[1]) if len(parts) > 1 else None
-    if not key_id:
-        key_id = int(parts[2]) if len(parts) > 2 and parts[2] else None
+    # На кнопке тариф и ключ. Данные из старого сообщения не подменяют эту кнопку.
+    tariff_id = int(parts[1]) if len(parts) > 1 and parts[1] else data.get('tariff_id')
+    key_id = int(parts[2]) if len(parts) > 2 and parts[2] else data.get('key_id')
     if not tariff_id:
         await callback.answer('❌ Ошибка: тариф не определён', show_alert=True)
         return
@@ -218,7 +215,11 @@ async def pay_with_balance_handler(callback: CallbackQuery, state: FSMContext):
     new_key_id = None
     order_id = None
     actual_deduct = 0
+    from database.db_payments import has_recent_balance_payment
     async with user_locks[user_internal_id]:
+        if has_recent_balance_payment(user_internal_id, tariff_id, key_id):
+            await callback.answer('✅ Эта оплата уже прошла', show_alert=True)
+            return
         current_balance = get_user_balance(user_internal_id)
         if current_balance < tariff_price_cents:
             await callback.answer('❌ Недостаточно средств на балансе', show_alert=True)
@@ -246,6 +247,7 @@ async def pay_with_balance_handler(callback: CallbackQuery, state: FSMContext):
                 prev_expires = prev.get('expires_at') if prev else None
                 if not extend_vpn_key(key_id, days):
                     raise RuntimeError(f'extend_vpn_key({key_id}) failed')
+                set_key_tariff(key_id, tariff_id)
                 restore_traffic_limit_in_db(key_id)
                 granted = True
                 logger.info(f'Ключ {key_id} продлён на {days} дней за баланс {actual_deduct} коп')
