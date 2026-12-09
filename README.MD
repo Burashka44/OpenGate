@@ -69,10 +69,10 @@
 OpenGate работает с панелями семейства **3x-UI / LucX** в режиме **subscription** (одна ссылка
 подписки на все протоколы сервера) и в режиме отдельных ключей:
 
-| Панель | Зачем выбирать |
-| :--- | :--- |
-| **3x-UI 2.x / 3.x** (`panel_type=xui`) | Автоопределение ветки 2.x (inbound API) и 3.x (client-centric API + CSRF/Bearer): VLESS, Reality, VMess, Trojan, Shadowsocks, Hysteria2 |
-| **LucX** (`panel_type=lucx`) | **Рекомендуется.** Тот же бот-флоу, но в единой подписке рядом с Xray идут запасные протоколы: **mieru** (`mierus://`), AmneziaWG, NaiveProxy и др. |
+| Панель | Автор / Репозиторий | Зачем выбирать |
+| :--- | :--- | :--- |
+| **3x-UI 2.x / 3.x** (`panel_type=xui`) | [MHSanaei/3x-ui](https://github.com/MHSanaei/3x-ui) | Автоопределение ветки 2.x (inbound API) и 3.x (client-centric API + CSRF/Bearer): VLESS, Reality, VMess, Trojan, Shadowsocks, Hysteria2 |
+| **LucX** (`panel_type=lucx`) | [AlexeyLCP/lucx-ui](https://github.com/AlexeyLCP/lucx-ui) | **Рекомендуется.** Тот же бот-флоу, но в единой подписке рядом с Xray идут запасные протоколы: **mieru** (`mierus://`), AmneziaWG, NaiveProxy и др. |
 
 > [!NOTE]
 > Другие панели (Marzban и т.п.) не поддерживаются. На панели 3x-UI должен быть отключён
@@ -231,6 +231,15 @@ python -m compileall -q bot database web main.py
 | **[ADMIN_GUIDE.md](ADMIN_GUIDE.md)** | Ручная установка, админка, бэкапы, синхронизация, тексты |
 | **[INTEGRATIONS.md](INTEGRATIONS.md)** | Все платёжные и внешние сервисы, ключи `settings`, первый запуск |
 | **[SMOKE_CHECKLIST.md](SMOKE_CHECKLIST.md)** | Чеклист проверки перед выходом в продакшен |
+
+---
+
+## Благодарности
+
+OpenGate опирается на замечательные открытые панели управления VPN-серверами:
+
+- **[3x-ui](https://github.com/MHSanaei/3x-ui)** от [@MHSanaei](https://github.com/MHSanaei) — фундамент и эталонная панель управления Xray.
+- **[LucX-UI](https://github.com/AlexeyLCP/lucx-ui)** от [@AlexeyLCP](https://github.com/AlexeyLCP) — мощный форк 3x-ui с поддержкой AmneziaWG, mieru, NaiveProxy и расширенных подписок.
 
 ---
 
