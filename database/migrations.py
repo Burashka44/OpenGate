@@ -34,7 +34,7 @@ def _add_column(conn: sqlite3.Connection, table: str, column_def: str) -> None:
 INITIAL_VERSION = 21
 
 # Текущая версия схемы БД (инкрементируется при добавлении новых миграций)
-LATEST_VERSION = 38
+LATEST_VERSION = 39
 
 
 def get_current_version() -> int:
@@ -1141,15 +1141,15 @@ def migration_37(conn: sqlite3.Connection) -> None:
         "UPDATE pages SET text_default = ? WHERE page_key = 'help'",
         (new_help,),
     )
-    # Если админ не кастомизировал help, либо в кастоме осталась чужая ссылка — чистим.
+    # Если в кастоме осталась старая сторонняя ссылка — чистим (пустой custom НЕ трогаем,
+    # иначе на новой установке копия дефолта заблокирует будущие обновления text_default).
     row = conn.execute(
         "SELECT text_custom FROM pages WHERE page_key = 'help'"
     ).fetchone()
     custom = (row["text_custom"] if row else None) or ""
-    if (not custom.strip()) or ("telegra.ph/Kak-nastroit-VPN" in custom):
+    if "telegra.ph/Kak-nastroit-VPN" in custom:
         conn.execute(
-            "UPDATE pages SET text_custom = ? WHERE page_key = 'help'",
-            (new_help,),
+            "UPDATE pages SET text_custom = NULL WHERE page_key = 'help'"
         )
     logger.info("Миграция v37 применена: help без сторонних ссылок")
 
@@ -1181,6 +1181,85 @@ def migration_38(conn: sqlite3.Connection) -> None:
     logger.info("Миграция v38 применена: outbox claimed_at + promo index")
 
 
+def migration_39(conn: sqlite3.Connection) -> None:
+    """
+    v39: предпродакшен-укрепление БД:
+    - payments.balance_reserved / discount_reserved / created_at — резерв баланса и скидки
+    - vpn_keys.panel_sync_pending / panel_reset_pending — очередь досинхронизации с панелью
+    - notification_log.notification_type — разделение expiry и auto_renew уведомлений
+    - индексы внешних платёжных ID, реферального дерева и уникальности page_token
+    """
+    _add_column(conn, "payments", "balance_reserved INTEGER NOT NULL DEFAULT 0")
+    _add_column(conn, "payments", "discount_reserved INTEGER NOT NULL DEFAULT 0")
+    _add_column(conn, "payments", "created_at DATETIME")
+    conn.execute(
+        "UPDATE payments SET created_at = COALESCE(paid_at, CURRENT_TIMESTAMP) "
+        "WHERE created_at IS NULL"
+    )
+
+    _add_column(conn, "vpn_keys", "panel_sync_pending INTEGER NOT NULL DEFAULT 0")
+    _add_column(conn, "vpn_keys", "panel_reset_pending INTEGER NOT NULL DEFAULT 0")
+
+    # Пересоздаём notification_log с колонкой notification_type для раздельного дедупа
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(notification_log)").fetchall()}
+    if "notification_type" not in cols:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS notification_log_new (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                vpn_key_id INTEGER NOT NULL,
+                sent_at DATE NOT NULL,
+                notification_type TEXT NOT NULL DEFAULT 'expiry',
+                FOREIGN KEY (vpn_key_id) REFERENCES vpn_keys(id)
+            )
+        """)
+        conn.execute("""
+            INSERT OR IGNORE INTO notification_log_new (id, vpn_key_id, sent_at, notification_type)
+            SELECT id, vpn_key_id, sent_at, 'expiry' FROM notification_log
+        """)
+        conn.execute("DROP TABLE notification_log")
+        conn.execute("ALTER TABLE notification_log_new RENAME TO notification_log")
+    conn.execute("DROP INDEX IF EXISTS idx_notification_log_unique")
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_notification_log_unique "
+        "ON notification_log(vpn_key_id, sent_at, notification_type)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_notification_log_vpn_key ON notification_log(vpn_key_id)"
+    )
+
+    # Уникальность page_token (с предварительной очисткой возможных исторических дублей)
+    conn.execute("""
+        UPDATE vpn_keys SET page_token = NULL
+        WHERE page_token IS NOT NULL
+          AND id NOT IN (
+              SELECT MIN(id) FROM vpn_keys
+              WHERE page_token IS NOT NULL
+              GROUP BY page_token
+          )
+    """)
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_vpn_keys_page_token_unique "
+        "ON vpn_keys(page_token) WHERE page_token IS NOT NULL"
+    )
+
+    # Недостающие индексы для рефералов и внешних провайдеров
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_users_referral_code ON users(referral_code)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_users_referred_by ON users(referred_by)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_payments_yookassa_id ON payments(yookassa_payment_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_payments_wata_id ON payments(wata_link_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_payments_platega_id ON payments(platega_transaction_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_payments_cardlink_id ON payments(cardlink_bill_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_payments_status_created ON payments(status, created_at)")
+
+    conn.execute(
+        "INSERT OR IGNORE INTO settings (key, value) VALUES ('backup_send_telegram', '1')"
+    )
+    conn.execute(
+        "INSERT OR IGNORE INTO settings (key, value) VALUES ('yookassa_vat_code', '1')"
+    )
+    logger.info("Миграция v39 применена: резервы баланса/скидок, очередь синка панели и индексы")
+
+
 MIGRATIONS = {
     22: migration_22,
     23: migration_23,
@@ -1199,6 +1278,7 @@ MIGRATIONS = {
     36: migration_36,
     37: migration_37,
     38: migration_38,
+    39: migration_39,
 }
 
 

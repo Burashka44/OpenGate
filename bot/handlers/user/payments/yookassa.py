@@ -33,7 +33,13 @@ async def pay_cards_select_tariff(callback: CallbackQuery):
 async def pay_cards_invoice(callback: CallbackQuery):
     """Создание инвойса для оплаты Картой (Новый ключ)."""
     from aiogram.types import LabeledPrice
-    from database.requests import get_tariff_by_id, get_user_internal_id, create_pending_order_from_tariff, update_order_tariff, get_setting
+    from database.requests import (
+        get_tariff_by_id, get_user_internal_id, create_pending_order_from_tariff,
+        update_order_tariff, get_setting, is_maintenance_mode,
+    )
+    if is_maintenance_mode():
+        await callback.answer('🚧 Технические работы. Оплата временно приостановлена.', show_alert=True)
+        return
     parts = callback.data.split(':')
     tariff_id = int(parts[1])
     order_id = parts[2] if len(parts) > 2 else None
@@ -76,7 +82,7 @@ async def pay_cards_invoice(callback: CallbackQuery):
                         "value": f"{price_rub:.2f}",
                         "currency": "RUB"
                     },
-                    "vat_code": 1,
+                    "vat_code": int(get_setting('yookassa_vat_code', '1') or 1),
                     "payment_mode": "full_prepayment",
                     "payment_subject": "service"
                 }
@@ -124,7 +130,13 @@ async def renew_cards_select_tariff(callback: CallbackQuery):
 async def renew_cards_invoice(callback: CallbackQuery):
     """Инвойс для продления (Картой)."""
     from aiogram.types import LabeledPrice
-    from database.requests import get_tariff_by_id, get_user_internal_id, create_pending_order_from_tariff, get_key_details_for_user, update_order_tariff, get_setting
+    from database.requests import (
+        get_tariff_by_id, get_user_internal_id, create_pending_order_from_tariff,
+        get_key_details_for_user, update_order_tariff, get_setting, is_maintenance_mode,
+    )
+    if is_maintenance_mode():
+        await callback.answer('🚧 Технические работы. Продление временно приостановлено.', show_alert=True)
+        return
     parts = callback.data.split(':')
     key_id = int(parts[1])
     tariff_id = int(parts[2])
@@ -166,7 +178,7 @@ async def renew_cards_invoice(callback: CallbackQuery):
                         "value": f"{price_rub:.2f}",
                         "currency": "RUB"
                     },
-                    "vat_code": 1,
+                    "vat_code": int(get_setting('yookassa_vat_code', '1') or 1),
                     "payment_mode": "full_prepayment",
                     "payment_subject": "service"
                 }
@@ -207,10 +219,16 @@ async def pay_qr_select_tariff(callback: CallbackQuery):
 @router.callback_query(F.data.startswith('qr_pay:'))
 async def qr_pay_create(callback: CallbackQuery):
     """Создаёт QR-платёж ЮКасса для нового ключа и отправляет QR-фото."""
-    from database.requests import get_tariff_by_id, get_user_internal_id, create_pending_order_from_tariff, save_yookassa_payment_id
+    from database.requests import (
+        get_tariff_by_id, get_user_internal_id, create_pending_order_from_tariff,
+        save_yookassa_payment_id, is_maintenance_mode, cancel_pending_order,
+    )
     from bot.services.billing import create_yookassa_qr_payment
     from bot.keyboards.user import yookassa_qr_kb
     from bot.keyboards.admin import home_only_kb
+    if is_maintenance_mode():
+        await callback.answer('🚧 Технические работы. Оплата временно приостановлена.', show_alert=True)
+        return
     tariff_id = int(callback.data.split(':')[1])
     tariff = get_tariff_by_id(tariff_id)
     if not tariff:
@@ -244,6 +262,7 @@ async def qr_pay_create(callback: CallbackQuery):
         photo = BufferedInputFile(qr_image_data, filename='qr.png')
         await safe_edit_or_send(callback.message, text, photo=photo, reply_markup=yookassa_qr_kb(order_id, back_callback='pay_qr', qr_url=qr_url), force_new=True)
     except (ValueError, RuntimeError) as e:
+        cancel_pending_order(order_id)
         logger.error(f'Ошибка создания QR ЮКасса: {e}')
         await safe_edit_or_send(callback.message, f'❌ <b>Ошибка создания QR</b>\n\n<i>{escape_html(str(e))}</i>\n\nПопробуйте другой способ оплаты.', reply_markup=home_only_kb())
     await callback.answer()
@@ -254,19 +273,21 @@ async def check_yookassa_payment(callback: CallbackQuery, state: FSMContext):
     Проверяет статус QR-платежа ЮКасса по нажатию «✅ Я оплатил».
     При успехе — делегирует обработку в complete_payment_flow().
     """
-    from database.requests import find_order_by_order_id, is_order_already_paid, update_payment_type
+    from database.requests import (
+        find_order_by_order_id, is_order_fulfilled, update_payment_type,
+        get_user_internal_id, cancel_pending_order,
+    )
     from bot.services.billing import check_yookassa_payment_status
     from bot.keyboards.admin import home_only_kb
     order_id = callback.data.split(':', 1)[1]
-    if is_order_already_paid(order_id):
-        order = find_order_by_order_id(order_id)
-        if order:
-            await finalize_payment_ui(callback.message, state, '✅ Оплата уже была обработана ранее.', order, user_id=callback.from_user.id)
-        await callback.answer()
-        return
     order = find_order_by_order_id(order_id)
-    if not order:
+    current_uid = get_user_internal_id(callback.from_user.id)
+    if not order or not current_uid or order.get('user_id') != current_uid:
         await callback.answer('❌ Ордер не найден', show_alert=True)
+        return
+    if is_order_fulfilled(order_id):
+        await finalize_payment_ui(callback.message, state, '✅ Оплата уже была обработана ранее.', order, user_id=callback.from_user.id)
+        await callback.answer()
         return
     yookassa_payment_id = order.get('yookassa_payment_id')
     if not yookassa_payment_id:
@@ -296,6 +317,7 @@ async def check_yookassa_payment(callback: CallbackQuery, state: FSMContext):
             referral_amount=0
         )
     elif status == 'canceled':
+        cancel_pending_order(order_id)
         await safe_edit_or_send(callback.message, '❌ <b>Платёж отменён</b>\n\nПохоже, платёж был отменён или истёк срок QR-кода.\nПопробуйте снова выбрать тариф.', reply_markup=home_only_kb(), force_new=True)
     else:
         await safe_edit_or_send(callback.message, '⏳ <b>Платёж ещё не поступил</b>\n\nОплатите QR-код и нажмите «✅ Я оплатил» снова.\n\n<i>Если только что оплатили — подождите пару секунд.</i>', reply_markup=callback.message.reply_markup)
@@ -322,10 +344,16 @@ async def renew_qr_select_tariff(callback: CallbackQuery):
 @router.callback_query(F.data.startswith('renew_pay_qr:'))
 async def renew_qr_create(callback: CallbackQuery):
     """Создаёт QR-платёж ЮКасса для продления ключа."""
-    from database.requests import get_tariff_by_id, get_user_internal_id, create_pending_order_from_tariff, save_yookassa_payment_id, get_key_details_for_user
+    from database.requests import (
+        get_tariff_by_id, get_user_internal_id, create_pending_order_from_tariff,
+        save_yookassa_payment_id, get_key_details_for_user, is_maintenance_mode, cancel_pending_order,
+    )
     from bot.services.billing import create_yookassa_qr_payment
     from bot.keyboards.user import yookassa_qr_kb
     from bot.keyboards.admin import home_only_kb
+    if is_maintenance_mode():
+        await callback.answer('🚧 Технические работы. Продление временно приостановлено.', show_alert=True)
+        return
     parts = callback.data.split(':')
     key_id = int(parts[1])
     tariff_id = int(parts[2])
@@ -362,6 +390,7 @@ async def renew_qr_create(callback: CallbackQuery):
         photo = BufferedInputFile(qr_image_data, filename='qr.png')
         await safe_edit_or_send(callback.message, text, photo=photo, reply_markup=yookassa_qr_kb(order_id, back_callback=f'renew_qr_tariff:{key_id}', qr_url=qr_url), force_new=True)
     except (ValueError, RuntimeError) as e:
+        cancel_pending_order(order_id)
         logger.error(f'Ошибка QR ЮКасса (продление): {e}')
         await safe_edit_or_send(callback.message, f'❌ <b>Ошибка создания QR</b>\n\n<i>{escape_html(str(e))}</i>', reply_markup=home_only_kb())
     await callback.answer()

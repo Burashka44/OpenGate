@@ -187,7 +187,13 @@ async def finalize_payment_ui(message: Message, state: FSMContext, text: str, or
 async def renew_invoice_cancel_handler(callback: CallbackQuery):
     """Отмена инвойса и возврат к выбору способа оплаты."""
     from bot.keyboards.user import renew_payment_method_kb
-    from database.requests import get_key_details_for_user, is_crypto_configured, is_stars_enabled, is_cards_enabled, get_user_internal_id, get_setting, is_yookassa_qr_configured, is_referral_enabled, get_referral_reward_type, get_user_balance, is_demo_payment_enabled, is_wata_configured, is_platega_configured, is_cardlink_configured, is_cryptobot_configured, is_heleket_configured
+    from database.requests import (
+        get_key_details_for_user, is_crypto_configured, is_stars_enabled, is_cards_enabled,
+        get_user_internal_id, is_yookassa_qr_configured, get_user_balance,
+        is_demo_payment_enabled, is_wata_configured, is_platega_configured,
+        is_cardlink_configured, is_cryptobot_configured, is_heleket_configured,
+        release_user_pending_holds,
+    )
     parts = callback.data.split(':')
     key_id = int(parts[1])
     telegram_id = callback.from_user.id
@@ -208,18 +214,20 @@ async def renew_invoice_cancel_handler(callback: CallbackQuery):
     heleket_enabled = is_heleket_configured()
     demo_enabled = is_demo_payment_enabled()
 
-    if not crypto_configured and (not stars_enabled) and (not cards_enabled) and (not yookassa_qr_enabled) and (not wata_enabled) and (not platega_enabled) and (not cardlink_enabled) and (not cryptobot_enabled) and (not heleket_enabled) and (not demo_enabled):
+    user_id = get_user_internal_id(telegram_id)
+    if user_id:
+        release_user_pending_holds(user_id)
+
+    balance_cents = get_user_balance(user_id) if user_id else 0
+    show_balance_button = balance_cents > 0
+
+    if not any([
+        crypto_configured, stars_enabled, cards_enabled, yookassa_qr_enabled,
+        wata_enabled, platega_enabled, cardlink_enabled, cryptobot_enabled,
+        heleket_enabled, demo_enabled, show_balance_button,
+    ]):
         await safe_edit_or_send(callback.message, '😔 Способы оплаты временно недоступны.', force_new=True)
         return
-
-    user_id = get_user_internal_id(telegram_id)
-                    
-    show_balance_button = False
-    if is_referral_enabled() and get_referral_reward_type() == 'balance':
-        if user_id:
-            balance_cents = get_user_balance(user_id)
-            if balance_cents > 0:
-                show_balance_button = True
 
     await safe_edit_or_send(
         callback.message,

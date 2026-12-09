@@ -62,14 +62,19 @@ async def _show_balance_payment_screen(callback: CallbackQuery, state: FSMContex
 @router.callback_query(F.data == 'pay_use_balance')
 async def pay_use_balance_buy_handler(callback: CallbackQuery, state: FSMContext):
     """Выбор тарифа для оплаты с баланса (новый ключ)."""
-    from database.requests import get_all_tariffs, get_user_internal_id, is_referral_enabled, get_referral_reward_type, get_user_balance
+    from database.requests import (
+        get_all_tariffs, get_user_internal_id, get_user_balance,
+        is_maintenance_mode, release_user_pending_holds,
+    )
     from bot.keyboards.user import tariff_select_kb
     from bot.keyboards.admin import home_only_kb
+    if is_maintenance_mode():
+        await callback.answer('🚧 Технические работы. Оплата временно приостановлена.', show_alert=True)
+        return
     telegram_id = callback.from_user.id
     user_id = get_user_internal_id(telegram_id)
-    if not is_referral_enabled() or get_referral_reward_type() != 'balance':
-        await callback.answer('❌ Оплата с баланса недоступна', show_alert=True)
-        return
+    if user_id:
+        release_user_pending_holds(user_id)
     balance_cents = get_user_balance(user_id) if user_id else 0
     if balance_cents <= 0:
         await callback.answer('❌ Недостаточно средств на балансе', show_alert=True)
@@ -89,9 +94,15 @@ async def pay_use_balance_renew_handler(callback: CallbackQuery, state: FSMConte
     Обработка кнопки «Использовать баланс» для продления.
     Callback: pay_use_balance:{key_id}
     """
-    from database.requests import get_user_internal_id, get_key_details_for_user, is_referral_enabled, get_referral_reward_type, get_user_balance, get_all_tariffs
+    from database.requests import (
+        get_user_internal_id, get_key_details_for_user, get_user_balance,
+        is_maintenance_mode, release_user_pending_holds,
+    )
     from bot.keyboards.user import renew_tariff_select_kb
     from bot.keyboards.admin import home_only_kb
+    if is_maintenance_mode():
+        await callback.answer('🚧 Технические работы. Продление временно приостановлено.', show_alert=True)
+        return
     key_id = int(callback.data.split(':')[1])
     telegram_id = callback.from_user.id
     user_id = get_user_internal_id(telegram_id)
@@ -99,9 +110,8 @@ async def pay_use_balance_renew_handler(callback: CallbackQuery, state: FSMConte
     if not key:
         await callback.answer('❌ Ключ не найден', show_alert=True)
         return
-    if not is_referral_enabled() or get_referral_reward_type() != 'balance':
-        await callback.answer('❌ Оплата с баланса недоступна', show_alert=True)
-        return
+    if user_id:
+        release_user_pending_holds(user_id)
     balance_cents = get_user_balance(user_id) if user_id else 0
     if balance_cents <= 0:
         await callback.answer('❌ Недостаточно средств на балансе', show_alert=True)
@@ -179,11 +189,15 @@ async def pay_with_balance_handler(callback: CallbackQuery, state: FSMContext):
         create_pending_order_from_tariff, complete_order, update_payment_key_id,
         add_to_balance, mark_order_fulfilled, consume_user_discount,
         get_key_details_for_user, get_vpn_key_by_id, delete_vpn_key, set_key_tariff,
+        is_maintenance_mode, set_key_panel_sync_pending, find_order_by_order_id,
     )
     from database.connection import get_db
     from bot.services.billing import get_discounted_tariff
     from bot.services.user_locks import user_locks
     from bot.services.vpn_api import push_key_to_panel, restore_traffic_limit_in_db
+    if is_maintenance_mode():
+        await callback.answer('🚧 Технические работы. Оплата временно приостановлена.', show_alert=True)
+        return
     data = await state.get_data()
     parts = callback.data.split(':')
     # На кнопке тариф и ключ. Данные из старого сообщения не подменяют эту кнопку.
@@ -290,9 +304,21 @@ async def pay_with_balance_handler(callback: CallbackQuery, state: FSMContext):
     # Панель — вне lock (не блокируем баланс при таймауте панели)
     if key_id and granted:
         try:
-            await push_key_to_panel(key_id, reset_traffic=True)
+            pushed = await push_key_to_panel(key_id, reset_traffic=True)
+            if not pushed:
+                set_key_panel_sync_pending(key_id, True, reset_traffic=True)
         except Exception as e:
+            set_key_panel_sync_pending(key_id, True, reset_traffic=True)
             logger.warning(f'balance renew panel sync key={key_id}: {e}')
+
+    if granted and order_id:
+        try:
+            from bot.services.alerts import send_payment_alert
+            full_order = find_order_by_order_id(order_id)
+            if full_order:
+                await send_payment_alert(callback.bot, full_order)
+        except Exception as alert_err:
+            logger.debug(f'balance payment alert {order_id}: {alert_err}')
 
     await state.update_data(balance_to_deduct=0)
 
@@ -320,9 +346,16 @@ async def pay_card_balance_handler(callback: CallbackQuery, state: FSMContext):
     Создаёт инвойс на remaining_cents (не на полную цену тарифа!)
     """
     from aiogram.types import LabeledPrice
-    from database.requests import get_tariff_by_id, get_user_internal_id, get_user_balance, create_pending_order_from_tariff, get_setting, get_key_details_for_user
+    from database.requests import (
+        get_tariff_by_id, get_user_internal_id, get_user_balance,
+        create_pending_order_from_tariff, get_setting, get_key_details_for_user,
+        is_maintenance_mode, find_order_by_order_id,
+    )
     from bot.services.billing import get_discounted_tariff
     from aiogram.exceptions import TelegramBadRequest
+    if is_maintenance_mode():
+        await callback.answer('🚧 Технические работы. Оплата временно приостановлена.', show_alert=True)
+        return
     data = await state.get_data()
     balance_to_deduct = data.get('balance_to_deduct', 0)
     tariff_price_cents = data.get('tariff_price_cents', 0)
@@ -360,17 +393,17 @@ async def pay_card_balance_handler(callback: CallbackQuery, state: FSMContext):
             await callback.answer('❌ Тариф недоступен для этого ключа', show_alert=True)
             return
     tariff = get_discounted_tariff(user_id, tariff)
-    if not tariff_price_cents:
-        tariff_price_cents = int(tariff.get('price_rub', 0) * 100)
-    if not balance_to_deduct:
-        balance_cents = get_user_balance(user_id)
-        balance_to_deduct = min(balance_cents, tariff_price_cents)
-    remaining_cents = tariff_price_cents - balance_to_deduct
-    await state.update_data(balance_to_deduct=balance_to_deduct, tariff_price_cents=tariff_price_cents, tariff_id=tariff_id, key_id=key_id, remaining_cents=remaining_cents)
+    tariff_price_cents = int(round(float(tariff.get('price_rub', 0) or 0) * 100))
+    balance_cents = get_user_balance(user_id)
+    balance_to_deduct = min(balance_cents, tariff_price_cents)
     (_, order_id) = create_pending_order_from_tariff(
         user_id=user_id, tariff=tariff, payment_type='cards', vpn_key_id=key_id,
         balance_to_deduct=balance_to_deduct,
     )
+    order_row = find_order_by_order_id(order_id) or {}
+    remaining_cents = int(order_row.get('amount_cents') or max(0, tariff_price_cents - balance_to_deduct))
+    actual_reserved = int(order_row.get('balance_to_deduct') or 0)
+    await state.update_data(balance_to_deduct=actual_reserved, tariff_price_cents=tariff_price_cents, tariff_id=tariff_id, key_id=key_id, remaining_cents=remaining_cents)
     price_rub = remaining_cents / 100
     price_kopecks = remaining_cents
     
@@ -388,7 +421,7 @@ async def pay_card_balance_handler(callback: CallbackQuery, state: FSMContext):
                         "value": f"{price_rub:.2f}",
                         "currency": "RUB"
                     },
-                    "vat_code": 1,
+                    "vat_code": int(get_setting('yookassa_vat_code', '1') or 1),
                     "payment_mode": "full_prepayment",
                     "payment_subject": "service"
                 }
@@ -423,11 +456,15 @@ async def pay_qr_balance_handler(callback: CallbackQuery, state: FSMContext):
     from database.requests import (
         get_tariff_by_id, get_user_internal_id, get_user_balance,
         create_pending_order_from_tariff, save_yookassa_payment_id, get_key_details_for_user,
+        is_maintenance_mode, find_order_by_order_id, cancel_pending_order,
     )
     from bot.services.billing import create_yookassa_qr_payment, get_discounted_tariff
     from bot.keyboards.user import yookassa_qr_kb
     from bot.keyboards.admin import home_only_kb
     from aiogram.types import BufferedInputFile
+    if is_maintenance_mode():
+        await callback.answer('🚧 Технические работы. Оплата временно приостановлена.', show_alert=True)
+        return
     data = await state.get_data()
     balance_to_deduct = data.get('balance_to_deduct', 0)
     tariff_price_cents = data.get('tariff_price_cents', 0)
@@ -461,18 +498,18 @@ async def pay_qr_balance_handler(callback: CallbackQuery, state: FSMContext):
             await callback.answer('❌ Тариф недоступен для этого ключа', show_alert=True)
             return
     tariff = get_discounted_tariff(user_id, tariff)
-    if not tariff_price_cents:
-        tariff_price_cents = int(tariff.get('price_rub', 0) * 100)
-    if not balance_to_deduct:
-        balance_cents = get_user_balance(user_id)
-        balance_to_deduct = min(balance_cents, tariff_price_cents)
-    remaining_cents = tariff_price_cents - balance_to_deduct
-    remaining_rub = remaining_cents / 100
-    await state.update_data(balance_to_deduct=balance_to_deduct, tariff_price_cents=tariff_price_cents, tariff_id=tariff_id, key_id=key_id, remaining_cents=remaining_cents)
+    tariff_price_cents = int(round(float(tariff.get('price_rub', 0) or 0) * 100))
+    balance_cents = get_user_balance(user_id)
+    balance_to_deduct = min(balance_cents, tariff_price_cents)
     (_, order_id) = create_pending_order_from_tariff(
         user_id=user_id, tariff=tariff, payment_type='yookassa_qr', vpn_key_id=key_id,
         balance_to_deduct=balance_to_deduct,
     )
+    order_row = find_order_by_order_id(order_id) or {}
+    remaining_cents = int(order_row.get('amount_cents') or max(0, tariff_price_cents - balance_to_deduct))
+    actual_reserved = int(order_row.get('balance_to_deduct') or 0)
+    remaining_rub = remaining_cents / 100
+    await state.update_data(balance_to_deduct=actual_reserved, tariff_price_cents=tariff_price_cents, tariff_id=tariff_id, key_id=key_id, remaining_cents=remaining_cents)
     await safe_edit_or_send(callback.message, '⏳ Создаём QR-код для оплаты...')
     try:
         bot_info = await callback.bot.get_me()
@@ -490,6 +527,7 @@ async def pay_qr_balance_handler(callback: CallbackQuery, state: FSMContext):
         back_cb = f'key_renew:{key_id}' if key_id else 'buy_key'
         await safe_edit_or_send(callback.message, text, photo=photo, reply_markup=yookassa_qr_kb(order_id, back_callback=back_cb, qr_url=qr_url), force_new=True)
     except (ValueError, RuntimeError) as e:
+        cancel_pending_order(order_id)
         logger.error(f'Ошибка создания QR ЮКасса: {e}')
         await safe_edit_or_send(callback.message, f'❌ <b>Ошибка создания QR</b>\n\n<i>{escape_html(str(e))}</i>\n\nПопробуйте другой способ оплаты.', reply_markup=home_only_kb())
     await callback.answer()

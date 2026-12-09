@@ -8,7 +8,7 @@ from typing import Optional, Dict, Any, List
 import asyncio
 
 from .panels.base import VPNAPIError, BaseVPNClient
-from .panels.xui import XUIClient
+from .panels.xui import XUIClient, filter_client_inbounds, NON_CLIENT_PROTOCOLS
 
 logger = logging.getLogger(__name__)
 
@@ -311,14 +311,11 @@ async def push_key_to_panel(key_id: int, reset_traffic: bool = False) -> bool:
     
     email = key.get('panel_email')
     inbound_id = key.get('panel_inbound_id')
-    client_uuid = key.get('client_uuid')
+    client_uuid = key.get('client_uuid') or ''
     panel_type = (key.get('panel_type') or 'xui').strip().lower() or 'xui'
 
-    if not email or not client_uuid:
-        logger.warning(f'push_key_to_panel: ключ {key_id} — неполные данные панели')
-        return False
-    if panel_type in XUI_FAMILY and not inbound_id:
-        logger.warning(f'push_key_to_panel: ключ {key_id} — неполные данные панели')
+    if not email:
+        logger.warning(f'push_key_to_panel: ключ {key_id} — отсутствует panel_email')
         return False
     
     # Конвертируем expires_at из БД → expiryTime (ms)
@@ -378,26 +375,36 @@ async def push_key_to_panel(key_id: int, reset_traffic: bool = False) -> bool:
         from bot.services.circuit_breaker import assert_closed, record_success, record_failure
         assert_closed(server_data['id'])
         client = get_client_from_server_data(server_data)
-        
+
+        is_client_api = panel_type == 'lucx' or (hasattr(client, 'uses_client_api') and await client.uses_client_api())
+        if not is_client_api and (not client_uuid or not inbound_id):
+            logger.warning(f'push_key_to_panel: ключ {key_id} (legacy panel) — нет client_uuid или inbound_id')
+            return False
+
         # Сброс счётчиков up/down на панели (если требуется)
         if reset_traffic:
-            await client.reset_client_traffic(inbound_id, email)
+            await client.reset_client_traffic(inbound_id or 0, email)
             logger.info(f'Сброшены счётчики трафика ключа {key_id} на панели')
-        
-        # Обновляем ВСЕ данные клиента на панели из нашей БД (включая enable:
-        # после продления клиент, отключённый панелью по сроку, снова включается)
-        from database.db_keys import is_key_active, is_traffic_exhausted
+
+        # Обновляем ВСЕ данные клиента на панели из нашей БД (включая enable и учёт бана)
+        from database.db_keys import is_key_active, is_traffic_exhausted, set_key_panel_sync_pending
+        target_enable = (
+            is_key_active(key)
+            and not is_traffic_exhausted(key)
+            and not bool(key.get('is_banned'))
+        )
         success = await client.update_client_full(
             inbound_id=inbound_id or 0,
             client_uuid=client_uuid,
             email=email,
             expiry_time_ms=expiry_time_ms,
             total_gb_bytes=traffic_limit,
-            enable=is_key_active(key) and not is_traffic_exhausted(key),
+            enable=target_enable,
         )
-        
+
         if success:
             record_success(server_data['id'])
+            set_key_panel_sync_pending(key_id, False)
             logger.info(f'Данные ключа {key_id} ({email}) успешно запушены на панель')
         else:
             record_failure(server_data['id'])
@@ -529,7 +536,8 @@ async def ensure_subscription_keys_on_server(key_id: int) -> Dict[str, int]:
 
         try:
             client = get_client_from_server_data(server_data)
-            inbounds = await client.get_inbounds()
+            all_inbounds = await client.get_inbounds()
+            inbounds = filter_client_inbounds(all_inbounds)
         except Exception as e:
             logger.warning(f"ensure_subscription_keys: сервер {server_id} недоступен: {e}")
             return stats
@@ -590,7 +598,11 @@ async def ensure_subscription_keys_on_server(key_id: int) -> Dict[str, int]:
             else:
                 days_left = 0
 
-            active = is_key_active(key) and not is_traffic_exhausted(key)
+            active = (
+                is_key_active(key)
+                and not is_traffic_exhausted(key)
+                and not bool(key.get('is_banned'))
+            )
 
             # LucX и 3x-UI 3.x: один клиент панели + attach ко всем inbound.
             # 3x-UI 2.x: addClient в каждый inbound (email с inbound-суффиксом).
@@ -772,5 +784,5 @@ __all__ = [
     "push_key_to_panel", "restore_traffic_limit_in_db",
     "get_bot_mode", "is_subscription_mode",
     "ensure_subscription_keys_on_server", "get_subscription_url_for_key",
-    "KNOWN_PANEL_TYPES", "XUI_FAMILY",
+    "KNOWN_PANEL_TYPES", "XUI_FAMILY", "filter_client_inbounds", "NON_CLIENT_PROTOCOLS",
 ]

@@ -3,8 +3,10 @@ param(
     [string]$Owner = 'Burashka44',
     [string]$Repo = 'OpenGate',
     [string]$Branch = 'main',
+    [string]$CommitMessage = 'Update OpenGate',
     [switch]$CreateRepo,
-    [switch]$PushOnly
+    [switch]$PushOnly,
+    [switch]$Force
 )
 
 $ErrorActionPreference = 'Stop'
@@ -81,27 +83,44 @@ foreach ($rel in $files) {
         content  = $b64
         encoding = 'base64'
     }
-    $tree += @{ path = ($rel -replace '\\', '/'); mode = '100644'; type = 'blob'; sha = $blob.sha }
-    Write-Host "  blob $($rel -replace '\\', '/')"
+    $relPosix = ($rel -replace '\\', '/')
+    $mode = if ($relPosix.EndsWith('.sh')) { '100755' } else { '100644' }
+    $tree += @{ path = $relPosix; mode = $mode; type = 'blob'; sha = $blob.sha }
+    Write-Host "  blob $relPosix ($mode)"
 }
 
 $treeObj = Invoke-GitHubApi -Method Post -Uri "https://api.github.com/repos/$Owner/$Repo/git/trees" -Body @{ tree = $tree }
 
-$commit = Invoke-GitHubApi -Method Post -Uri "https://api.github.com/repos/$Owner/$Repo/git/commits" -Body @{
-    message = "OpenGate"
-    tree    = $treeObj.sha
-}
-
+$parentSha = $null
 try {
-    Invoke-GitHubApi -Method Patch -Uri "https://api.github.com/repos/$Owner/$Repo/git/refs/heads/$Branch" -Body @{
-        sha   = $commit.sha
-        force = $true
+    $refInfo = Invoke-GitHubApi -Method Get -Uri "https://api.github.com/repos/$Owner/$Repo/git/ref/heads/$Branch"
+    if ($refInfo -and $refInfo.object -and $refInfo.object.sha) {
+        $parentSha = $refInfo.object.sha
     }
 } catch {
+    $parentSha = $null
+}
+
+$commitBody = @{
+    message = $CommitMessage
+    tree    = $treeObj.sha
+}
+if ($parentSha) {
+    $commitBody.parents = @($parentSha)
+}
+
+$commit = Invoke-GitHubApi -Method Post -Uri "https://api.github.com/repos/$Owner/$Repo/git/commits" -Body $commitBody
+
+if ($parentSha) {
+    Invoke-GitHubApi -Method Patch -Uri "https://api.github.com/repos/$Owner/$Repo/git/refs/heads/$Branch" -Body @{
+        sha   = $commit.sha
+        force = [bool]$Force
+    } | Out-Null
+} else {
     Invoke-GitHubApi -Method Post -Uri "https://api.github.com/repos/$Owner/$Repo/git/refs" -Body @{
         ref = "refs/heads/$Branch"
         sha = $commit.sha
-    }
+    } | Out-Null
 }
 
 Invoke-GitHubApi -Method Patch -Uri "https://api.github.com/repos/$Owner/$Repo" -Body @{ description = $Description } | Out-Null

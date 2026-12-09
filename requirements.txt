@@ -8,3 +8,6 @@ pillow>=12.3,<13
 # Нужен для FSM-хранилища при заполненной настройке redis_fsm_url
 # (aiogram.fsm.storage.redis). Без пакета бот молча откатывается на MemoryStorage.
 redis>=5.0,<7
+
+# Опциональное AES-256 шифрование ZIP-архивов бэкапов для отправки в Telegram (BACKUP_ZIP_PASSWORD)
+pyzipper>=0.3.6,<1

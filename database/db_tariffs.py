@@ -33,14 +33,14 @@ def get_all_tariffs(include_hidden: bool = False) -> List[Dict[str, Any]]:
         if include_hidden:
             cursor = conn.execute("""
                 SELECT id, name, duration_days, price_cents, price_stars, price_rub, 
-                       display_order, is_active, traffic_limit_gb, group_id
+                       display_order, is_active, traffic_limit_gb, group_id, protocol_family
                 FROM tariffs
                 ORDER BY display_order, id
             """)
         else:
             cursor = conn.execute("""
                 SELECT id, name, duration_days, price_cents, price_stars, price_rub, 
-                       display_order, is_active, traffic_limit_gb, group_id
+                       display_order, is_active, traffic_limit_gb, group_id, protocol_family
                 FROM tariffs
                 WHERE is_active = 1
                 ORDER BY display_order, id
@@ -60,7 +60,7 @@ def get_tariff_by_id(tariff_id: int) -> Optional[Dict[str, Any]]:
     with get_db() as conn:
         cursor = conn.execute("""
             SELECT id, name, duration_days, price_cents, price_stars, price_rub, 
-                   display_order, is_active, traffic_limit_gb, group_id
+                   display_order, is_active, traffic_limit_gb, group_id, protocol_family
             FROM tariffs
             WHERE id = ?
         """, (tariff_id,))

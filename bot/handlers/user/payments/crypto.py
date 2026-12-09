@@ -32,8 +32,14 @@ async def renew_crypto_select_tariff(callback: CallbackQuery):
 @router.callback_query(F.data.startswith('renew_pay_crypto:'))
 async def renew_crypto_invoice(callback: CallbackQuery):
     """Инвойс для оплаты Crypto (за продление ключа)."""
-    from database.requests import get_tariff_by_id, get_user_internal_id, create_pending_order_from_tariff, get_key_details_for_user, update_order_tariff, get_setting
+    from database.requests import (
+        get_tariff_by_id, get_user_internal_id, create_pending_order_from_tariff,
+        get_key_details_for_user, update_order_tariff, get_setting, is_maintenance_mode,
+    )
     from bot.services.billing import build_crypto_payment_url, extract_item_id_from_url
+    if is_maintenance_mode():
+        await callback.answer('🚧 Технические работы. Продление временно приостановлено.', show_alert=True)
+        return
     parts = callback.data.split(':')
     key_id = int(parts[1])
     tariff_id = int(parts[2])
@@ -85,8 +91,14 @@ async def pay_crypto_select_tariff(callback: CallbackQuery):
 @router.callback_query(F.data.startswith('crypto_pay:'))
 async def pay_crypto_invoice(callback: CallbackQuery):
     """Создание ссылки на оплату Crypto (Простой режим)."""
-    from database.requests import get_tariff_by_id, update_order_tariff, get_setting, get_user_internal_id, create_pending_order_from_tariff
+    from database.requests import (
+        get_tariff_by_id, update_order_tariff, get_setting,
+        get_user_internal_id, create_pending_order_from_tariff, is_maintenance_mode,
+    )
     from bot.services.billing import build_crypto_payment_url, extract_item_id_from_url
+    if is_maintenance_mode():
+        await callback.answer('🚧 Технические работы. Оплата временно приостановлена.', show_alert=True)
+        return
     parts = callback.data.split(':')
     tariff_id = int(parts[1])
     order_id = parts[2] if len(parts) > 2 else None

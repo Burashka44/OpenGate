@@ -42,11 +42,15 @@ async def platega_pay_create(callback: CallbackQuery):
     """Создаёт транзакцию Platega для нового ключа и отправляет QR-фото."""
     from database.requests import (
         get_tariff_by_id, get_user_internal_id, create_pending_order_from_tariff,
-        save_platega_transaction_id
+        save_platega_transaction_id, is_maintenance_mode, cancel_pending_order,
     )
     from bot.services.billing import create_platega_payment
     from bot.keyboards.user import platega_qr_kb
     from bot.keyboards.admin import home_only_kb
+
+    if is_maintenance_mode():
+        await callback.answer('🚧 Технические работы. Оплата временно приостановлена.', show_alert=True)
+        return
 
     tariff_id = int(callback.data.split(':')[1])
     tariff = get_tariff_by_id(tariff_id)
@@ -103,6 +107,7 @@ async def platega_pay_create(callback: CallbackQuery):
             force_new=True
         )
     except (ValueError, RuntimeError) as e:
+        cancel_pending_order(order_id)
         logger.error(f'Ошибка создания Platega-транзакции: {e}')
         await safe_edit_or_send(
             callback.message,
@@ -142,11 +147,15 @@ async def renew_platega_create(callback: CallbackQuery):
     """Создаёт транзакцию Platega для продления ключа."""
     from database.requests import (
         get_tariff_by_id, get_user_internal_id, create_pending_order_from_tariff,
-        save_platega_transaction_id, get_key_details_for_user
+        save_platega_transaction_id, get_key_details_for_user, is_maintenance_mode, cancel_pending_order,
     )
     from bot.services.billing import create_platega_payment
     from bot.keyboards.user import platega_qr_kb
     from bot.keyboards.admin import home_only_kb
+
+    if is_maintenance_mode():
+        await callback.answer('🚧 Технические работы. Продление временно приостановлено.', show_alert=True)
+        return
 
     parts = callback.data.split(':')
     key_id = int(parts[1])
@@ -207,6 +216,7 @@ async def renew_platega_create(callback: CallbackQuery):
             force_new=True
         )
     except (ValueError, RuntimeError) as e:
+        cancel_pending_order(order_id)
         logger.error(f'Ошибка Platega (продление): {e}')
         await safe_edit_or_send(
             callback.message,
@@ -224,26 +234,27 @@ async def check_platega_payment(callback: CallbackQuery, state: FSMContext):
     При успехе — делегирует обработку в complete_payment_flow().
     """
     import time
-    from database.requests import find_order_by_order_id, is_order_already_paid, update_payment_type
+    from database.requests import (
+        find_order_by_order_id, is_order_fulfilled, update_payment_type,
+        get_user_internal_id, cancel_pending_order,
+    )
     from bot.services.billing import check_platega_payment_status, complete_payment_flow
     from bot.keyboards.admin import home_only_kb
 
     order_id = callback.data.split(':', 1)[1]
-
-    if is_order_already_paid(order_id):
-        order = find_order_by_order_id(order_id)
-        if order:
-            await finalize_payment_ui(
-                callback.message, state,
-                '✅ Оплата уже была обработана ранее.',
-                order, user_id=callback.from_user.id
-            )
-        await callback.answer()
+    order = find_order_by_order_id(order_id)
+    current_uid = get_user_internal_id(callback.from_user.id)
+    if not order or not current_uid or order.get('user_id') != current_uid:
+        await callback.answer('❌ Ордер не найден', show_alert=True)
         return
 
-    order = find_order_by_order_id(order_id)
-    if not order:
-        await callback.answer('❌ Ордер не найден', show_alert=True)
+    if is_order_fulfilled(order_id):
+        await finalize_payment_ui(
+            callback.message, state,
+            '✅ Оплата уже была обработана ранее.',
+            order, user_id=callback.from_user.id
+        )
+        await callback.answer()
         return
 
     transaction_id = order.get('platega_transaction_id')
@@ -293,6 +304,7 @@ async def check_platega_payment(callback: CallbackQuery, state: FSMContext):
             referral_amount=0
         )
     elif status == 'canceled':
+        cancel_pending_order(order_id)
         await safe_edit_or_send(
             callback.message,
             '❌ <b>Платёж отменён</b>\n\nПохоже, платёж был отменён.\nПопробуйте снова выбрать тариф.',

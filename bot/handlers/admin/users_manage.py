@@ -172,7 +172,7 @@ async def request_ban_confirmation(callback: CallbackQuery, state: FSMContext):
 
 @router.callback_query(F.data.startswith('admin_user_ban_confirm:'))
 async def confirm_ban_toggle(callback: CallbackQuery, state: FSMContext):
-    """Подтверждение и выполнение бана/разбана."""
+    """Подтверждение и выполнение бана/разбана (включая отключение/включение ключей на VPN-панелях)."""
     if not is_admin(callback.from_user.id):
         await callback.answer('⛔ Доступ запрещён', show_alert=True)
         return
@@ -181,8 +181,48 @@ async def confirm_ban_toggle(callback: CallbackQuery, state: FSMContext):
     if new_status is None:
         await callback.answer('Пользователь не найден', show_alert=True)
         return
+
+    from database.requests import (
+        get_user_keys_with_servers_by_telegram_id, set_key_panel_sync_pending,
+        release_user_pending_holds, get_user_internal_id,
+    )
+    from database.db_keys import is_key_active, is_traffic_exhausted
+    from bot.services.vpn_api import get_client_from_server_data
+
     if new_status:
-        await callback.answer('🚫 Пользователь заблокирован', show_alert=True)
+        uid = get_user_internal_id(telegram_id)
+        if uid:
+            try:
+                release_user_pending_holds(uid)
+            except Exception as hold_err:
+                logger.warning(f"ban: release holds user={uid}: {hold_err}")
+
+    user_keys = get_user_keys_with_servers_by_telegram_id(telegram_id)
+    for k in user_keys:
+        email = k.get('panel_email')
+        if not email:
+            continue
+        target_enable = False if new_status else (is_key_active(k) and not is_traffic_exhausted(k))
+        try:
+            srv = {
+                'id': k['server_id'], 'name': k.get('server_name'),
+                'host': k['host'], 'port': k['port'],
+                'web_base_path': k.get('web_base_path', ''),
+                'login': k['login'], 'password': k['password'],
+                'protocol': k.get('protocol', 'https'),
+                'api_token': k.get('api_token'),
+                'panel_type': k.get('panel_type') or 'xui',
+                'public_host': k.get('public_host'),
+                'extra_config': k.get('extra_config'),
+            }
+            client = get_client_from_server_data(srv)
+            await client.set_clients_enabled_by_email(email, target_enable)
+        except Exception as e:
+            set_key_panel_sync_pending(k['id'], True, reset_traffic=False)
+            logger.warning(f"ban toggle sync key={k['id']} ({email}): {e} (поставлено в очередь sync)")
+
+    if new_status:
+        await callback.answer('🚫 Пользователь заблокирован (ключи отключены)', show_alert=True)
     else:
         await callback.answer('✅ Пользователь разблокирован', show_alert=True)
     await _show_user_view_edit(callback, state, telegram_id)

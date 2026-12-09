@@ -16,7 +16,12 @@ database/*.db
 database/*.db-*
 .env
 opengate.env
-config.py
+/config.py
+data
+tests
+tools
+.pytest_cache
+.ruff_cache
 *.md
 !README.MD
 OpenGateStore_*.png

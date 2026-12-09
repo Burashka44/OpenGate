@@ -4,7 +4,8 @@ WORKDIR /app
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    WEB_BIND_HOST=0.0.0.0
+    WEB_BIND_HOST=0.0.0.0 \
+    DB_PATH=/app/data/vpn_bot.db
 
 # Системные зависимости для pillow/qrcode
 RUN apt-get update \
@@ -19,13 +20,16 @@ RUN pip install --no-cache-dir --upgrade pip \
 
 COPY . .
 
-# Секреты не в образе: config.py.example → config.py, значения из env (BOT_TOKEN/ADMIN_IDS)
+# Секреты не в образе: config.py.example → config.py, значения из env (BOT_TOKEN/ADMIN_IDS).
+# Код приложения остаётся root:root (read-only для uid 10001); запись разрешена только в data/logs/backup.
 RUN cp config.py.example config.py \
-    && mkdir -p logs database backup \
+    && mkdir -p data logs database backup \
     && useradd -r -u 10001 -d /app -s /usr/sbin/nologin opengate \
-    && chown -R opengate:opengate /app \
+    && chown -R root:root /app \
+    && chown -R opengate:opengate /app/data /app/logs /app/backup \
+    && chmod 700 /app/data /app/backup \
     && sed -i 's/\r$//' docker-entrypoint.sh \
-    && chmod +x docker-entrypoint.sh
+    && chmod 755 docker-entrypoint.sh
 
 # Стартует от root только чтобы поправить владельца bind-mount'ов,
 # затем entrypoint переключается на opengate (uid 10001).

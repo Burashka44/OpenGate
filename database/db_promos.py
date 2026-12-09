@@ -199,13 +199,27 @@ def get_promo_stats(promo_id: int) -> Dict[str, Any]:
 
 
 def get_user_next_discount(user_id: int) -> int:
-    """Персональная скидка (%) на следующую покупку."""
+    """
+    Персональная скидка (%) на следующую покупку.
+    Учитывает скидку, временно зарезервированную в активном pending-ордере пользователя,
+    чтобы при смене способа оплаты или возврате в меню скидка не пропадала.
+    """
     with get_db() as conn:
-        cursor = conn.execute(
+        row = conn.execute(
             "SELECT next_discount_percent FROM users WHERE id = ?", (user_id,)
-        )
-        row = cursor.fetchone()
-        return (row['next_discount_percent'] or 0) if row else 0
+        ).fetchone()
+        direct = int(row['next_discount_percent'] or 0) if row else 0
+        if direct > 0:
+            return direct
+        held = conn.execute(
+            """
+            SELECT COALESCE(MAX(discount_reserved), 0) AS d
+            FROM payments
+            WHERE user_id = ? AND status = 'pending' AND discount_reserved > 0
+            """,
+            (user_id,),
+        ).fetchone()
+        return int(held['d'] or 0) if held else 0
 
 
 def set_user_next_discount(user_id: int, percent: int) -> None:

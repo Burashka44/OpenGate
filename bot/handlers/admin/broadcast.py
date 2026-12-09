@@ -319,56 +319,78 @@ async def broadcast_start(callback: CallbackQuery):
     await callback.answer()
 
 
+_active_broadcast_task: asyncio.Task | None = None
+
+
+def _broadcast_cancel_kb():
+    from aiogram.types import InlineKeyboardButton
+    from aiogram.utils.keyboard import InlineKeyboardBuilder
+    b = InlineKeyboardBuilder()
+    b.row(InlineKeyboardButton(text="🛑 Остановить рассылку", callback_data="broadcast_cancel"))
+    return b.as_markup()
+
+
 @router.callback_query(F.data == "broadcast_in_progress")
 async def broadcast_in_progress_callback(callback: CallbackQuery):
     """Уведомление о том, что рассылка уже идёт."""
     if not is_admin(callback.from_user.id):
         await callback.answer("⛔ Доступ запрещён", show_alert=True)
         return
-    await callback.answer("⏳ Рассылка уже идёт, дождитесь завершения", show_alert=True)
+    await callback.answer("⏳ Рассылка уже идёт, дождитесь завершения или остановите её", show_alert=True)
+
+
+@router.callback_query(F.data == "broadcast_cancel")
+async def broadcast_cancel_callback(callback: CallbackQuery):
+    """Отменяет активную фоновую рассылку."""
+    global _active_broadcast_task
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔ Доступ запрещён", show_alert=True)
+        return
+    if _active_broadcast_task and not _active_broadcast_task.done():
+        _active_broadcast_task.cancel()
+        await callback.answer("🛑 Остановка рассылки...", show_alert=True)
+    else:
+        set_broadcast_in_progress(False)
+        await callback.answer("ℹ️ Активной рассылки нет", show_alert=True)
 
 
 @router.callback_query(F.data == "broadcast_confirm")
 async def broadcast_confirm(callback: CallbackQuery, bot: Bot):
-    """Запускает рассылку."""
+    """Запускает рассылку в фоновой задаче без блокировки других апдейтов администратора."""
+    global _active_broadcast_task
     if not is_admin(callback.from_user.id):
         await callback.answer("⛔ Доступ запрещён", show_alert=True)
         return
-    
-    # Проверяем ещё раз
-    if is_broadcast_in_progress():
+
+    if is_broadcast_in_progress() or (_active_broadcast_task and not _active_broadcast_task.done()):
         await callback.answer("⏳ Рассылка уже идёт!", show_alert=True)
         return
-    
+
     msg_data = get_broadcast_message()
     if not msg_data:
         await callback.answer("❌ Сообщение не задано!", show_alert=True)
         return
-    
+
     current_filter = get_setting('broadcast_filter', 'all')
     user_ids = get_users_for_broadcast(current_filter)
-    
+
     if not user_ids:
         await callback.answer("❌ Нет получателей!", show_alert=True)
         return
-    
-    # Устанавливаем флаг
+
     set_broadcast_in_progress(True)
-    
     total = len(user_ids)
-    sent = 0
-    blocked = 0
-    errors = 0
-    
-    # Начинаем рассылку
-    await safe_edit_or_send(callback.message, 
+
+    status_msg = await safe_edit_or_send(
+        callback.message,
         f"📤 <b>Рассылка запущена</b>\n\n"
         f"Отправлено: 0/{total}\n"
         f"🚫 Заблокировали бота: 0\n"
-        f"⚠️ Ошибки: 0"
-    )
-    await callback.answer()
-    
+        f"⚠️ Ошибки: 0",
+        reply_markup=_broadcast_cancel_kb(),
+    ) or callback.message
+    await callback.answer("📤 Рассылка запущена в фоне")
+
     text = msg_data.get('text', '')
     photo_file_id = msg_data.get('photo_file_id')
 
@@ -378,53 +400,70 @@ async def broadcast_confirm(callback: CallbackQuery, bot: Bot):
         else:
             await bot.send_message(chat_id=chat_id, text=text, parse_mode='HTML')
 
-    try:
-        for i, user_id in enumerate(user_ids):
-            for attempt in range(3):
-                try:
-                    await _send(user_id)
-                    sent += 1
-                except TelegramRetryAfter as e:
-                    if attempt < 2:
-                        await asyncio.sleep(float(e.retry_after or 5) + 1)
-                        continue
-                    errors += 1
-                except TelegramForbiddenError:
-                    # Пользователь заблокировал бота
-                    blocked += 1
-                except TelegramBadRequest as e:
-                    logger.warning(f"Ошибка отправки {user_id}: {e}")
-                    errors += 1
-                except Exception as e:
-                    logger.error(f"Неожиданная ошибка отправки {user_id}: {e}")
-                    errors += 1
-                break
-            
-            # Обновляем прогресс каждые 10 сообщений
-            if (i + 1) % 10 == 0 or (i + 1) == total:
-                try:
-                    await safe_edit_or_send(callback.message, 
-                        f"📤 <b>Рассылка в процессе...</b>\n\n"
-                        f"Отправлено: {sent}/{total}\n"
-                        f"🚫 Заблокировали бота: {blocked}\n"
-                        f"⚠️ Ошибки: {errors}"
-                    )
-                except Exception:
-                    pass  # прогресс не критичен
-            
-            # Задержка между сообщениями
-            await asyncio.sleep(0.5)
-    finally:
-        set_broadcast_in_progress(False)
-    
-    # Итоговый отчёт
-    await safe_edit_or_send(callback.message, 
-        f"✅ <b>Рассылка завершена!</b>\n\n"
-        f"📤 Отправлено: {sent}\n"
-        f"🚫 Заблокировали бота: {blocked}\n"
-        f"⚠️ Ошибки: {errors}",
-        reply_markup=home_only_kb()
-    )
+    async def _runner() -> None:
+        global _active_broadcast_task
+        sent = 0
+        blocked = 0
+        errors = 0
+        cancelled = False
+        try:
+            for i, user_id in enumerate(user_ids):
+                for attempt in range(3):
+                    try:
+                        await _send(user_id)
+                        sent += 1
+                    except TelegramRetryAfter as e:
+                        if attempt < 2:
+                            await asyncio.sleep(float(e.retry_after or 5) + 1)
+                            continue
+                        errors += 1
+                    except TelegramForbiddenError:
+                        blocked += 1
+                    except TelegramBadRequest as e:
+                        logger.warning(f"Ошибка отправки {user_id}: {e}")
+                        errors += 1
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as e:
+                        logger.error(f"Неожиданная ошибка отправки {user_id}: {e}")
+                        errors += 1
+                    break
+
+                if (i + 1) % 10 == 0 or (i + 1) == total:
+                    try:
+                        await safe_edit_or_send(
+                            status_msg,
+                            f"📤 <b>Рассылка в процессе...</b>\n\n"
+                            f"Отправлено: {sent}/{total}\n"
+                            f"🚫 Заблокировали бота: {blocked}\n"
+                            f"⚠️ Ошибки: {errors}",
+                            reply_markup=_broadcast_cancel_kb(),
+                        )
+                    except Exception:
+                        pass
+
+                await asyncio.sleep(0.08)
+        except asyncio.CancelledError:
+            cancelled = True
+            logger.info(f"Рассылка остановлена администратором ({sent}/{total})")
+        finally:
+            set_broadcast_in_progress(False)
+            _active_broadcast_task = None
+
+        header = "🛑 <b>Рассылка остановлена</b>" if cancelled else "✅ <b>Рассылка завершена!</b>"
+        try:
+            await safe_edit_or_send(
+                status_msg,
+                f"{header}\n\n"
+                f"📤 Отправлено: {sent}/{total}\n"
+                f"🚫 Заблокировали бота: {blocked}\n"
+                f"⚠️ Ошибки: {errors}",
+                reply_markup=home_only_kb(),
+            )
+        except Exception:
+            pass
+
+    _active_broadcast_task = asyncio.create_task(_runner())
 
 
 # ============================================================================

@@ -153,14 +153,8 @@ def _resolve_pay_demo(ctx: dict) -> Optional[dict]:
 
 
 def _resolve_pay_balance(ctx: dict) -> Optional[dict]:
-    """Кнопка «Использовать баланс». Видна только при referral + balance > 0."""
-    from database.requests import (
-        is_referral_enabled, get_referral_reward_type,
-        get_user_balance, get_user_internal_id,
-    )
-
-    if not is_referral_enabled() or get_referral_reward_type() != 'balance':
-        return None
+    """Кнопка «Использовать баланс». Видна при любом положительном личном балансе пользователя."""
+    from database.requests import get_user_balance, get_user_internal_id
 
     telegram_id = ctx.get('telegram_id')
     if not telegram_id:

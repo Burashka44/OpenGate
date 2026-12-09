@@ -9,6 +9,8 @@ services:
       BOT_TOKEN: ${BOT_TOKEN}
       ADMIN_IDS: ${ADMIN_IDS}
       WEB_BIND_HOST: ${WEB_BIND_HOST:-0.0.0.0}
+      DB_PATH: ${DB_PATH:-/app/data/vpn_bot.db}
+      BACKUP_ZIP_PASSWORD: ${BACKUP_ZIP_PASSWORD:-}
       ALLOW_FORCE_GIT_RESET: ${ALLOW_FORCE_GIT_RESET:-0}
       REQUIRE_REDIS_FSM: ${REQUIRE_REDIS_FSM:-0}
     ports:
@@ -16,8 +18,8 @@ services:
       # На хосте лучше проксировать nginx → 127.0.0.1:8081 и не публиковать порт наружу.
       - "${WEB_PORT:-127.0.0.1:8081}:8081"
     volumes:
-      # Сохраняем БД и логи между перезапусками
-      - ./database:/app/database
+      # Сохраняем БД в отдельном каталоге data/ (не затирая код пакета /app/database/*.py при обновлении образа!)
+      - ./data:/app/data
       - ./logs:/app/logs
       - ./backup:/app/backup
     # Опционально: Redis FSM — раскомментируйте сервис redis и строку ниже

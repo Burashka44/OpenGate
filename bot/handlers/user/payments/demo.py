@@ -80,7 +80,7 @@ async def demo_pay_handler(callback: CallbackQuery):
     from aiogram.types import InlineKeyboardButton
     
     builder = InlineKeyboardBuilder()
-    builder.row(InlineKeyboardButton(text='⬅️ Назад к тарифами', callback_data='demo_tariffs'))
+    builder.row(InlineKeyboardButton(text='⬅️ Назад к тарифам', callback_data='demo_tariffs'))
     builder.row(InlineKeyboardButton(text='🈴 На главную', callback_data='start'))
     
     await safe_edit_or_send(callback.message, text, reply_markup=builder.as_markup())
@@ -117,7 +117,7 @@ async def renew_demo_pay_handler(callback: CallbackQuery):
     from aiogram.types import InlineKeyboardButton
     
     builder = InlineKeyboardBuilder()
-    builder.row(InlineKeyboardButton(text='⬅️ Назад к тарифами', callback_data=f'renew_demo_tariffs:{key_id}'))
+    builder.row(InlineKeyboardButton(text='⬅️ Назад к тарифам', callback_data=f'renew_demo_tariffs:{key_id}'))
     builder.row(InlineKeyboardButton(text='🈴 На главную', callback_data='start'))
     
     await safe_edit_or_send(callback.message, text, reply_markup=builder.as_markup())

@@ -85,6 +85,8 @@ async def _create_heleket_payment_flow(
             force_new=True
         )
     except (ValueError, RuntimeError) as e:
+        from database.requests import cancel_pending_order
+        cancel_pending_order(order_id)
         logger.error(f'Ошибка создания Heleket-платежа: {e}')
         await safe_edit_or_send(
             callback.message,
@@ -96,8 +98,12 @@ async def _create_heleket_payment_flow(
 @router.callback_query(F.data.startswith('heleket_pay:'))
 async def heleket_pay_create(callback: CallbackQuery):
     """Создаёт платёж Heleket для нового ключа."""
-    from database.requests import get_tariff_by_id, get_user_internal_id, create_pending_order_from_tariff
+    from database.requests import get_tariff_by_id, get_user_internal_id, create_pending_order_from_tariff, is_maintenance_mode
     from bot.services.billing import get_discounted_tariff
+
+    if is_maintenance_mode():
+        await callback.answer('🚧 Технические работы. Оплата временно приостановлена.', show_alert=True)
+        return
 
     tariff_id = int(callback.data.split(':')[1])
     tariff = get_tariff_by_id(tariff_id)
@@ -149,9 +155,14 @@ async def renew_heleket_select_tariff(callback: CallbackQuery):
 async def renew_heleket_create(callback: CallbackQuery):
     """Создаёт платёж Heleket для продления ключа."""
     from database.requests import (
-        get_tariff_by_id, get_user_internal_id, create_pending_order_from_tariff, get_key_details_for_user
+        get_tariff_by_id, get_user_internal_id, create_pending_order_from_tariff,
+        get_key_details_for_user, is_maintenance_mode,
     )
     from bot.services.billing import get_discounted_tariff
+
+    if is_maintenance_mode():
+        await callback.answer('🚧 Технические работы. Продление временно приостановлено.', show_alert=True)
+        return
 
     parts = callback.data.split(':')
     key_id = int(parts[1])
@@ -183,26 +194,26 @@ async def renew_heleket_create(callback: CallbackQuery):
 @router.callback_query(F.data.startswith('check_heleket:'))
 async def check_heleket_payment(callback: CallbackQuery, state: FSMContext):
     """Проверяет статус платежа Heleket по нажатию «✅ Я оплатил»."""
-    from database.requests import find_order_by_order_id, is_order_already_paid
+    from database.requests import (
+        find_order_by_order_id, is_order_fulfilled, get_user_internal_id, cancel_pending_order,
+    )
     from bot.services.billing import check_heleket_payment_status, complete_payment_flow
     from bot.keyboards.admin import home_only_kb
 
     order_id = callback.data.split(':', 1)[1]
-
-    if is_order_already_paid(order_id):
-        order = find_order_by_order_id(order_id)
-        if order:
-            await finalize_payment_ui(
-                callback.message, state,
-                '✅ Оплата уже была обработана ранее.',
-                order, user_id=callback.from_user.id
-            )
-        await callback.answer()
+    order = find_order_by_order_id(order_id)
+    current_uid = get_user_internal_id(callback.from_user.id)
+    if not order or not current_uid or order.get('user_id') != current_uid:
+        await callback.answer('❌ Ордер не найден', show_alert=True)
         return
 
-    order = find_order_by_order_id(order_id)
-    if not order:
-        await callback.answer('❌ Ордер не найден', show_alert=True)
+    if is_order_fulfilled(order_id):
+        await finalize_payment_ui(
+            callback.message, state,
+            '✅ Оплата уже была обработана ранее.',
+            order, user_id=callback.from_user.id
+        )
+        await callback.answer()
         return
 
     invoice_id = order.get('provider_invoice_id')
@@ -236,6 +247,7 @@ async def check_heleket_payment(callback: CallbackQuery, state: FSMContext):
             referral_amount=0
         )
     elif status == 'canceled':
+        cancel_pending_order(order_id)
         await safe_edit_or_send(
             callback.message,
             '❌ <b>Платёж отменён или истёк</b>\n\nСоздайте платёж заново, выбрав тариф.',

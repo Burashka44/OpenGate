@@ -17,7 +17,7 @@ from database.migrations import run_migrations
 
 from bot.services.vpn_api import close_all_clients
 from bot.services.scheduler import run_daily_tasks, run_update_check_scheduler, run_traffic_sync_scheduler
-from bot.services.ops import healthcheck_loop, auto_renew_loop
+from bot.services.ops import healthcheck_loop, auto_renew_loop, pending_payments_poll_loop
 from web.server import start_web_server, stop_web_server
 
 # Импорт роутеров
@@ -58,9 +58,6 @@ logger = logging.getLogger(__name__)
 async def on_startup(bot: Bot):
     """Действия при запуске бота."""
     logger.info("🚀 Бот запускается...")
-    
-    # Применяем миграции БД
-    run_migrations()
 
     # Рассылка, прерванная рестартом, не должна блокировать новые
     from bot.handlers.admin.broadcast import set_broadcast_in_progress
@@ -229,6 +226,8 @@ async def main():
     # Повтор необработанных вебхук-событий из outbox
     from bot.services.webhook_outbox import outbox_retry_loop
     outbox_tasks = asyncio.create_task(outbox_retry_loop(bot))
+    # Фоновый опрос внешних платежей (СБП/QR/Cardlink/WATA/Platega/CryptoBot/Heleket) + очистка протухших резервов
+    poll_tasks = asyncio.create_task(pending_payments_poll_loop(bot))
     
     # Встроенный веб-сервер (sub page + вебхуки), если web_enabled=1.
     web_runner = await start_web_server(bot)
@@ -247,17 +246,27 @@ async def main():
 
     heartbeat_task = asyncio.create_task(_heartbeat_loop())
     
+    bg_tasks = (
+        daily_tasks,
+        update_tasks,
+        traffic_tasks,
+        health_tasks,
+        renew_tasks,
+        outbox_tasks,
+        poll_tasks,
+        heartbeat_task,
+    )
     try:
         await dp.start_polling(bot)
     finally:
-        daily_tasks.cancel()
-        update_tasks.cancel()
-        traffic_tasks.cancel()
-        health_tasks.cancel()
-        renew_tasks.cancel()
-        outbox_tasks.cancel()
-        heartbeat_task.cancel()
+        for t in bg_tasks:
+            t.cancel()
+        await asyncio.gather(*bg_tasks, return_exceptions=True)
         await stop_web_server(web_runner)
+        try:
+            await storage.close()
+        except Exception as e:
+            logger.debug(f"storage.close: {e}")
         await bot.session.close()
 
 

@@ -33,7 +33,13 @@ async def renew_stars_select_tariff(callback: CallbackQuery):
 async def renew_stars_invoice(callback: CallbackQuery):
     """Инвойс для продления (Stars)."""
     from aiogram.types import LabeledPrice
-    from database.requests import get_tariff_by_id, get_user_internal_id, create_pending_order_from_tariff, get_key_details_for_user, update_order_tariff
+    from database.requests import (
+        get_tariff_by_id, get_user_internal_id, create_pending_order_from_tariff,
+        get_key_details_for_user, update_order_tariff, is_maintenance_mode,
+    )
+    if is_maintenance_mode():
+        await callback.answer('🚧 Технические работы. Продление временно приостановлено.', show_alert=True)
+        return
     parts = callback.data.split(':')
     key_id = int(parts[1])
     tariff_id = int(parts[2])
@@ -77,7 +83,10 @@ async def pay_stars_select_tariff(callback: CallbackQuery):
 async def pay_stars_invoice(callback: CallbackQuery):
     """Создание инвойса для оплаты Stars."""
     from aiogram.types import LabeledPrice
-    from database.requests import get_tariff_by_id, update_order_tariff
+    from database.requests import get_tariff_by_id, update_order_tariff, is_maintenance_mode, cancel_pending_order
+    if is_maintenance_mode():
+        await callback.answer('🚧 Технические работы. Оплата временно приостановлена.', show_alert=True)
+        return
     parts = callback.data.split(':')
     tariff_id = int(parts[1])
     order_id = parts[2] if len(parts) > 2 else None
@@ -101,6 +110,7 @@ async def pay_stars_invoice(callback: CallbackQuery):
         price_stars = tariff['price_stars']
         await callback.message.answer_invoice(title=bot_name, description=f"Оплата тарифа «{tariff['name']}» ({days} дн.).", payload=order_id, currency='XTR', prices=[LabeledPrice(label=f"Тариф {tariff['name']}", amount=price_stars)], reply_markup=InlineKeyboardBuilder().row(InlineKeyboardButton(text=f'⭐️ Оплатить {price_stars} XTR', pay=True)).row(InlineKeyboardButton(text='❌ Отмена', callback_data='buy_key')).as_markup())
     except Exception as e:
+        cancel_pending_order(order_id)
         import logging
         logging.getLogger(__name__).error(f'Ошибка при выставлении счета Stars: {e}')
         await callback.answer('❌ Произошла ошибка при создании счета', show_alert=True)

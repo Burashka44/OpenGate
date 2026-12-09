@@ -112,12 +112,21 @@ async def process_key_extend(message: Message, state: FSMContext):
     key_id = data.get('current_key_id')
     success = extend_vpn_key(key_id, days)
     if success:
-        await safe_edit_or_send(message, f'✅ Ключ продлён на {days} дней!', force_new=True)
+        from database.requests import set_key_panel_sync_pending
         from bot.services.vpn_api import push_key_to_panel, restore_traffic_limit_in_db
         # Восстанавливаем лимит трафика в БД
         restore_traffic_limit_in_db(key_id)
         # Пушим ВСЕ данные из БД на панель (сброс up/down + обновление)
-        await push_key_to_panel(key_id, reset_traffic=True)
+        pushed = await push_key_to_panel(key_id, reset_traffic=True)
+        if pushed:
+            await safe_edit_or_send(message, f'✅ Ключ продлён на {days} дней и обновлён на сервере!', force_new=True)
+        else:
+            set_key_panel_sync_pending(key_id, True, reset_traffic=True)
+            await safe_edit_or_send(
+                message,
+                f'⚠️ Ключ продлён на {days} дней в БД, но сервер временно недоступен — синхронизация поставлена в очередь.',
+                force_new=True,
+            )
         key = get_vpn_key_by_id(key_id)
         if key:
             await state.set_state(AdminStates.key_view)
@@ -139,13 +148,15 @@ async def reset_key_traffic(callback: CallbackQuery, state: FSMContext):
         await callback.answer('❌ Сервер неактивен', show_alert=True)
         return
     try:
-        # Обнуляем traffic_used и пороги уведомлений в БД
-        from database.requests import reset_key_traffic_notification
+        from database.requests import reset_key_traffic_notification, set_key_panel_sync_pending
         reset_key_traffic_notification(key_id)
-        # Пушим данные из БД на панель (сброс up/down + правильные expiryTime и totalGB)
         from bot.services.vpn_api import push_key_to_panel
-        await push_key_to_panel(key_id, reset_traffic=True)
-        await callback.answer('✅ Трафик успешно сброшен!', show_alert=True)
+        pushed = await push_key_to_panel(key_id, reset_traffic=True)
+        if pushed:
+            await callback.answer('✅ Трафик успешно сброшен!', show_alert=True)
+        else:
+            set_key_panel_sync_pending(key_id, True, reset_traffic=True)
+            await callback.answer('⚠️ Сброшено в БД, синхронизация с панелью поставлена в очередь', show_alert=True)
     except VPNAPIError as e:
         logger.error(f'Ошибка сброса трафика: {e}')
         await callback.answer(f'❌ Ошибка: {e}', show_alert=True)
@@ -192,14 +203,20 @@ async def process_change_traffic_limit(message: Message, state: FSMContext):
         await safe_edit_or_send(message, '❌ Ключ не найден')
         return
     try:
-        # Сначала обновляем лимит в БД
-        from database.requests import update_key_traffic_limit
+        from database.requests import update_key_traffic_limit, set_key_panel_sync_pending
         update_key_traffic_limit(key_id, traffic_gb * (1024**3))
-        # Пушим данные из БД на панель
         from bot.services.vpn_api import push_key_to_panel
-        await push_key_to_panel(key_id)
+        pushed = await push_key_to_panel(key_id)
         traffic_text = f'{traffic_gb} ГБ' if traffic_gb > 0 else 'без лимита'
-        await safe_edit_or_send(message, f'✅ Лимит трафика успешно обновлён: {traffic_text}!', force_new=True)
+        if pushed:
+            await safe_edit_or_send(message, f'✅ Лимит трафика успешно обновлён: {traffic_text}!', force_new=True)
+        else:
+            set_key_panel_sync_pending(key_id, True, reset_traffic=False)
+            await safe_edit_or_send(
+                message,
+                f'⚠️ Лимит обновлён в БД ({traffic_text}), синхронизация с панелью поставлена в очередь.',
+                force_new=True,
+            )
         await state.set_state(AdminStates.key_view)
     except VPNAPIError as e:
         logger.error(f'Ошибка обновления лимита трафика: {e}')
@@ -235,7 +252,7 @@ async def select_add_key_server(callback: CallbackQuery, state: FSMContext):
         await callback.answer('⛔ Доступ запрещён', show_alert=True)
         return
     from database.requests import get_server_by_id
-    from bot.services.vpn_api import is_subscription_mode
+    from bot.services.vpn_api import is_subscription_mode, filter_client_inbounds
     server_id = int(callback.data.split(':')[1])
     server = get_server_by_id(server_id)
     if not server:
@@ -243,13 +260,13 @@ async def select_add_key_server(callback: CallbackQuery, state: FSMContext):
         return
     await state.update_data(add_key_server_id=server_id)
 
-    # Subscription mode: пропускаем выбор inbound — ключ создаётся во всех
+    # Subscription mode: пропускаем выбор inbound — ключ создаётся во всех клиентских inbound
     if is_subscription_mode():
         try:
             client = get_client_from_server_data(server)
-            inbounds = await client.get_inbounds()
+            inbounds = filter_client_inbounds(await client.get_inbounds())
             if not inbounds:
-                await callback.answer('❌ На сервере нет inbound', show_alert=True)
+                await callback.answer('❌ На сервере нет клиентских inbound', show_alert=True)
                 return
         except VPNAPIError as e:
             await callback.answer(f'❌ Ошибка: {e}', show_alert=True)
@@ -264,9 +281,9 @@ async def select_add_key_server(callback: CallbackQuery, state: FSMContext):
 
     try:
         client = get_client_from_server_data(server)
-        inbounds = await client.get_inbounds()
+        inbounds = filter_client_inbounds(await client.get_inbounds())
         if not inbounds:
-            await callback.answer('❌ На сервере нет inbound', show_alert=True)
+            await callback.answer('❌ На сервере нет клиентских inbound', show_alert=True)
             return
         await state.set_state(AdminStates.add_key_inbound)
         await safe_edit_or_send(callback.message, f"🖥️ <b>Сервер:</b> <code>{server['name']}</code>\n\nВыберите протокол (inbound):", reply_markup=add_key_inbound_kb(inbounds))
@@ -350,33 +367,60 @@ async def confirm_add_key(callback: CallbackQuery, state: FSMContext, bot: Bot):
         admin_tariff = get_admin_tariff()
         tariff_id = admin_tariff['id']
 
+        from bot.services.vpn_api import filter_client_inbounds
+        import time as _time
         if subscription_mode:
-            inbounds = await client.get_inbounds()
+            inbounds = filter_client_inbounds(await client.get_inbounds())
             if not inbounds:
-                await callback.answer('❌ На сервере нет inbound', show_alert=True)
+                await callback.answer('❌ На сервере нет клиентских inbound', show_alert=True)
                 return
             sub_id = _uuid.uuid4().hex
             min_inbound_id = min(inb['id'] for inb in inbounds)
             first_uuid = None
             created = 0
-            for inb in inbounds:
-                try:
-                    flow = await client.get_inbound_flow(inb['id'])
-                    res = await client.add_client(
-                        inbound_id=inb['id'], email=email,
-                        total_gb=traffic_gb, expire_days=days,
-                        limit_ip=1, tg_id=str(user_telegram_id),
-                        flow=flow, sub_id=sub_id,
-                    )
-                    if inb['id'] == min_inbound_id:
-                        first_uuid = res['uuid']
-                    created += 1
-                except Exception as e:
-                    logger.warning(
-                        f"admin_add_key (subscription): не удалось создать клиента "
-                        f"в inbound {inb['id']}: {e}"
-                    )
+            panel_type = (server.get('panel_type') or 'xui').strip().lower() or 'xui'
+            client_centric = panel_type == 'lucx' or (hasattr(client, 'uses_client_api') and await client.uses_client_api())
+            if client_centric and hasattr(client, 'ensure_lucx_client'):
+                inbound_ids = [inb['id'] for inb in inbounds if inb.get('id') is not None]
+                expiry_ms = int((_time.time() + days * 86400) * 1000) if days > 0 else 0
+                res = await client.ensure_lucx_client(
+                    email=email,
+                    inbound_ids=inbound_ids,
+                    sub_id=sub_id,
+                    expiry_time_ms=expiry_ms,
+                    total_gb_bytes=traffic_limit_bytes,
+                    enable=True,
+                    tg_id=str(user_telegram_id),
+                    limit_ip=1,
+                )
+                first_uuid = res.get('uuid') or sub_id
+                sub_id = res.get('sub_id') or sub_id
+                created = len(inbound_ids)
+            else:
+                for inb in inbounds:
+                    try:
+                        flow = await client.get_inbound_flow(inb['id'])
+                        res = await client.add_client(
+                            inbound_id=inb['id'], email=email,
+                            total_gb=traffic_gb, expire_days=days,
+                            limit_ip=1, tg_id=str(user_telegram_id),
+                            flow=flow, sub_id=sub_id,
+                        )
+                        if inb['id'] == min_inbound_id or not first_uuid:
+                            if res.get('uuid'):
+                                first_uuid = res['uuid']
+                        created += 1
+                    except Exception as e:
+                        logger.warning(
+                            f"admin_add_key (subscription): не удалось создать клиента "
+                            f"в inbound {inb['id']}: {e}"
+                        )
             if not first_uuid or created == 0:
+                if created:
+                    try:
+                        await client.delete_clients_by_email_on_server(email)
+                    except Exception:
+                        pass
                 raise RuntimeError('Не удалось создать ни одного клиента на сервере')
             key_id = create_vpn_key_subscription_admin(
                 user_id=user_id, server_id=server_id, tariff_id=tariff_id,
@@ -539,8 +583,10 @@ async def sync_db_to_panel(callback: CallbackQuery, state: FSMContext):
                 
                 if needs_fix:
                     try:
-                        await push_key_to_panel(key['id'])
-                        fixed += 1
+                        if await push_key_to_panel(key['id']):
+                            fixed += 1
+                        else:
+                            errors += 1
                     except Exception as e:
                         errors += 1
                         logger.error(f"Ошибка синхронизации ключа {key['id']} ({email}): {e}")

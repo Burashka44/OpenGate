@@ -14,7 +14,7 @@ import logging
 import os
 import shutil
 import zipfile
-from datetime import datetime, time as dt_time, timedelta
+from datetime import datetime, time as dt_time, timedelta, timezone
 from io import BytesIO
 from typing import Optional
 
@@ -28,7 +28,7 @@ from database.requests import (
     get_setting, get_expiring_keys, is_notification_sent_today, log_notification_sent
 )
 from bot.services.vpn_api import get_client_from_server_data, VPNAPIError, format_traffic
-from bot.utils.git_utils import check_for_updates
+from bot.utils.git_utils import check_for_updates, update_unavailable_reason
 from bot.utils.text import escape_html
 from bot.utils.update_block import is_update_blocked, get_blocked_message, try_unblock
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
@@ -36,12 +36,19 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 logger = logging.getLogger(__name__)
 
-# Путь к базе данных бота
-BOT_DB_PATH = os.path.join(os.path.dirname(__file__), '..', '..', 'database', 'vpn_bot.db')
-
 # Корневая папка проекта и папка для локальных бэкапов
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
 BACKUP_DIR = os.path.join(PROJECT_ROOT, 'backup')
+
+
+def _get_bot_db_path() -> str:
+    """Возвращает актуальный путь к БД бота с учётом DB_PATH (Docker volume / тесты)."""
+    from database.connection import DB_PATH
+    return os.path.abspath(os.environ.get("DB_PATH", "").strip() or DB_PATH)
+
+
+# Обратная совместимость для внешних импортов
+BOT_DB_PATH = _get_bot_db_path()
 
 # Сколько дней хранить локальные бэкапы
 BACKUP_RETENTION_DAYS = 7
@@ -168,27 +175,53 @@ async def send_daily_stats(bot: Bot) -> None:
         logger.error(f"Ошибка при отправке суточной статистики: {e}")
 
 
+def _get_backup_zip_password() -> str:
+    """Пароль шифрования ZIP-бэкапов для отправки в Telegram (AES-256 при наличии pyzipper)."""
+    env_pwd = os.environ.get("BACKUP_ZIP_PASSWORD", "").strip()
+    if env_pwd:
+        return env_pwd
+    try:
+        return (get_setting('backup_zip_password', '') or '').strip()
+    except Exception:
+        return ''
+
+
 async def create_backup_archive() -> Optional[bytes]:
     """
-    Создаёт ZIP-архив с бэкапами.
-    
+    Создаёт ZIP-архив с бэкапами (опционально с AES-256 шифрованием через pyzipper,
+    если задан BACKUP_ZIP_PASSWORD / backup_zip_password).
+
     Включает:
     - vpn_bot.db — база данных бота
     - server_NAME_x-ui.db — база каждого VPN-сервера
-    
-    Returns:
-        Байты ZIP-архива или None при ошибке
     """
     import tempfile
     from database.connection import backup_database
 
     tmp_db = None
+    zip_pwd = _get_backup_zip_password()
     try:
         archive_buffer = BytesIO()
-        
-        with zipfile.ZipFile(archive_buffer, 'w', zipfile.ZIP_DEFLATED) as zf:
+        zf_ctx = None
+        if zip_pwd:
+            try:
+                import pyzipper
+                zf_ctx = pyzipper.AESZipFile(
+                    archive_buffer,
+                    'w',
+                    compression=pyzipper.ZIP_DEFLATED,
+                    encryption=pyzipper.WZ_AES,
+                )
+                zf_ctx.setpassword(zip_pwd.encode('utf-8'))
+            except ImportError:
+                logger.warning("BACKUP_ZIP_PASSWORD задан, но pyzipper не установлен — создаётся обычный ZIP")
+                zf_ctx = zipfile.ZipFile(archive_buffer, 'w', zipfile.ZIP_DEFLATED)
+        else:
+            zf_ctx = zipfile.ZipFile(archive_buffer, 'w', zipfile.ZIP_DEFLATED)
+
+        with zf_ctx as zf:
             # Консистентный снимок бот-БД (WAL-safe)
-            bot_db_path = os.path.abspath(BOT_DB_PATH)
+            bot_db_path = _get_bot_db_path()
             if os.path.exists(bot_db_path):
                 fd, tmp_db = tempfile.mkstemp(suffix='.db')
                 os.close(fd)
@@ -197,29 +230,28 @@ async def create_backup_archive() -> Optional[bytes]:
                 logger.info(f"Добавлен в архив: vpn_bot.db ({os.path.getsize(tmp_db)} байт)")
             else:
                 logger.warning(f"База данных бота не найдена: {bot_db_path}")
-            
+
             # Скачиваем и добавляем бэкапы VPN-серверов
             servers = get_all_servers()
             for server in servers:
                 if not server.get('is_active'):
                     continue
-                    
+
                 try:
                     client = get_client_from_server_data(server)
                     backup_data = await client.get_database_backup()
-                    
-                    # Имя файла: server_НАЗВАНИЕ_x-ui.db
+
                     safe_name = server['name'].replace(' ', '_').replace('/', '_')
                     filename = f"server_{safe_name}_x-ui.db"
-                    
+
                     zf.writestr(filename, backup_data)
                     logger.info(f"Добавлен в архив: {filename} ({len(backup_data)} байт)")
-                    
+
                 except VPNAPIError as e:
                     logger.warning(f"Не удалось скачать бэкап сервера {server['name']}: {e}")
                 except Exception as e:
                     logger.error(f"Ошибка при скачивании бэкапа сервера {server['name']}: {e}")
-        
+
         archive_buffer.seek(0)
         return archive_buffer.read()
         
@@ -247,10 +279,15 @@ async def save_local_backup() -> None:
     day_dir = os.path.join(BACKUP_DIR, today)
     
     try:
-        os.makedirs(day_dir, exist_ok=True)
-        
+        os.makedirs(day_dir, mode=0o700, exist_ok=True)
+        if os.name == 'posix':
+            try:
+                os.chmod(day_dir, 0o700)
+            except OSError:
+                pass
+
         # Консистентный онлайн-бэкап через sqlite3.backup API
-        bot_db_path = os.path.abspath(BOT_DB_PATH)
+        bot_db_path = _get_bot_db_path()
         if os.path.exists(bot_db_path):
             dest = os.path.join(day_dir, 'vpn_bot.db')
             backup_database(dest, bot_db_path)
@@ -286,6 +323,11 @@ async def save_local_backup() -> None:
                 
                 with open(dest, 'wb') as f:
                     f.write(backup_data)
+                if os.name == 'posix':
+                    try:
+                        os.chmod(dest, 0o600)
+                    except OSError:
+                        pass
                 
                 logger.info(f"Локальный бэкап: {filename} ({len(backup_data)} байт)")
                 
@@ -351,7 +393,12 @@ async def send_backup_archive(bot: Bot) -> None:
         
         # Удаляем бэкапы старше 7 дней
         cleanup_old_backups()
-        
+
+        # Отправка архива в Telegram регулируется настройкой backup_send_telegram (по умолчанию 1)
+        if get_setting('backup_send_telegram', '1') != '1':
+            logger.info("📦 Локальный бэкап сохранён; отправка архива в Telegram отключена (backup_send_telegram=0)")
+            return
+
         # Создаём ZIP-архив для отправки в Telegram
         archive_data = await create_backup_archive()
         
@@ -557,6 +604,12 @@ async def check_and_notify_updates(bot: Bot) -> None:
     """
     logger.info("🔍 Ежедневная проверка обновлений...")
     
+    # В Docker или без доступного .git пропускаем git-проверку без спама ошибками
+    unavail = update_unavailable_reason()
+    if unavail:
+        logger.debug(f"Автопроверка обновлений пропущена: {unavail}")
+        return
+
     # Проверяем настроен ли GitHub URL
     if not GITHUB_REPO_URL:
         logger.warning("GitHub URL не настроен, пропускаем проверку обновлений")
@@ -731,8 +784,12 @@ async def monthly_traffic_reset(bot: Bot) -> None:
                 reset_key_traffic_notification(key['id'])
                 
                 # Пушим на панель (сброс up/down + правильные данные из БД)
-                await push_key_to_panel(key['id'], reset_traffic=True)
-                reset_success += 1
+                if await push_key_to_panel(key['id'], reset_traffic=True):
+                    reset_success += 1
+                else:
+                    reset_errors += 1
+                    from database.requests import set_key_panel_sync_pending
+                    set_key_panel_sync_pending(key['id'], True, reset_traffic=True)
             except Exception as e:
                 reset_errors += 1
                 logger.error(f"Ошибка сброса трафика для ключа {key['id']}: {e}")
@@ -786,7 +843,10 @@ async def monthly_traffic_reset(bot: Bot) -> None:
                     expires_at = key.get('expires_at')
                     panel_ms = panel['expiryTime']
                     if expires_at:
-                        dt = datetime.fromisoformat(str(expires_at))
+                        raw_dt = str(expires_at).strip().replace('Z', '+00:00')
+                        dt = datetime.fromisoformat(raw_dt)
+                        if dt.tzinfo is None:
+                            dt = dt.replace(tzinfo=timezone.utc)
                         expected_ms = int(dt.timestamp() * 1000)
                         
                         # Расхождение > 1 день
@@ -812,8 +872,12 @@ async def monthly_traffic_reset(bot: Bot) -> None:
                         already_pushed = reset_enabled and (traffic_limit > 0)
                         if not already_pushed:
                             try:
-                                await push_key_to_panel(key['id'])
-                                sync_fixed += 1
+                                if await push_key_to_panel(key['id']):
+                                    sync_fixed += 1
+                                else:
+                                    sync_errors += 1
+                                    from database.requests import set_key_panel_sync_pending
+                                    set_key_panel_sync_pending(key['id'], True, reset_traffic=False)
                             except Exception as e:
                                 sync_errors += 1
                                 logger.error(f"Ошибка сверки ключа {key['id']} ({email}): {e}")
@@ -854,9 +918,20 @@ async def sync_traffic_stats(bot: Bot) -> None:
     """
     from database.requests import (
         get_all_active_keys_with_server, bulk_update_traffic,
-        update_key_notified_pct, get_setting
+        update_key_notified_pct, get_setting, get_keys_pending_panel_sync,
     )
-    
+    from bot.services.vpn_api import push_key_to_panel, ensure_subscription_keys_on_server
+
+    # Сначала дожимаем ключи с отложенной синхронизацией панели (после временной недоступности сервера)
+    pending_sync = get_keys_pending_panel_sync(limit=50)
+    for p in pending_sync:
+        try:
+            pushed = await push_key_to_panel(p['id'], reset_traffic=bool(p.get('panel_reset_pending')))
+            if pushed and p.get('sub_id'):
+                await ensure_subscription_keys_on_server(p['id'])
+        except Exception as sync_err:
+            logger.debug(f"sync_traffic_stats pending sync key={p['id']}: {sync_err}")
+
     keys = get_all_active_keys_with_server()
     if not keys:
         return
@@ -979,11 +1054,16 @@ async def sync_traffic_stats(bot: Bot) -> None:
                     else:
                         keyname = f"Ключ #{key['id']}"
                     
-                    msg = notification_text_template.format(
-                        keyname=keyname,
-                        percent=threshold,
-                        used=format_traffic(traffic_used),
-                        limit=format_traffic(traffic_limit)
+                    safe_keyname = escape_html(str(keyname))
+                    used_str = format_traffic(traffic_used)
+                    limit_str = format_traffic(traffic_limit)
+                    msg = (
+                        notification_text_template
+                        .replace('{keyname}', safe_keyname)
+                        .replace('%имяключа%', safe_keyname)
+                        .replace('{percent}', str(threshold))
+                        .replace('{used}', used_str)
+                        .replace('{limit}', limit_str)
                     )
                     
                     try:

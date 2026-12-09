@@ -201,7 +201,7 @@ def get_tariffs_by_group(group_id: int) -> List[Dict[str, Any]]:
     with get_db() as conn:
         cursor = conn.execute("""
             SELECT id, name, duration_days, price_cents, price_stars, price_rub, 
-                   display_order, is_active, traffic_limit_gb, group_id
+                   display_order, is_active, traffic_limit_gb, group_id, protocol_family
             FROM tariffs
             WHERE group_id = ? AND is_active = 1
             ORDER BY display_order, id
@@ -215,7 +215,8 @@ def get_active_servers_by_group(group_id: int) -> List[Dict[str, Any]]:
     with get_db() as conn:
         cursor = conn.execute("""
             SELECT s.id, s.name, s.host, s.port, s.web_base_path, s.login,
-                   s.password, s.is_active, s.protocol, s.api_token
+                   s.password, s.is_active, s.protocol, s.api_token,
+                   s.panel_type, s.weight, s.public_host, s.extra_config
             FROM servers s
             JOIN server_groups sg ON sg.server_id = s.id
             WHERE sg.group_id = ? AND s.is_active = 1

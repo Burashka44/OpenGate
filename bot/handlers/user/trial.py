@@ -27,6 +27,8 @@ async def _check_trial_channel_gate(callback: CallbackQuery) -> bool:
         member = await callback.bot.get_chat_member(chat_id=channel_id, user_id=callback.from_user.id)
         if member.status in ('member', 'administrator', 'creator'):
             return True
+        if member.status == 'restricted' and getattr(member, 'is_member', False):
+            return True
     except Exception as e:
         # Канал недоступен боту (не админ / неверный ID) — не блокируем юзеров
         logger.warning(f'Trial-гейт: не удалось проверить подписку на {channel_id}: {e}')
@@ -77,10 +79,14 @@ async def activate_trial_subscription(callback: CallbackQuery, state: FSMContext
     from database.requests import (
         is_trial_enabled, get_trial_tariff_id, has_used_trial, get_tariff_by_id,
         get_or_create_user, claim_trial, release_trial, create_initial_vpn_key,
-        create_pending_order, complete_order, mark_order_fulfilled,
+        create_pending_order, complete_order, mark_order_fulfilled, is_maintenance_mode,
     )
     from bot.services.user_locks import user_locks
     from bot.handlers.user.payments.keys_config import start_new_key_config
+
+    if is_maintenance_mode():
+        await callback.answer('🚧 Технические работы. Активация временно приостановлена.', show_alert=True)
+        return
 
     user_id = callback.from_user.id
 

@@ -1,7 +1,8 @@
 import logging
+import secrets
 import uuid
 import asyncio
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from aiogram import Router, F
 from aiogram.types import Message, CallbackQuery
 from aiogram.filters import Command, CommandObject, StateFilter
@@ -273,7 +274,7 @@ async def key_show_handler(callback: CallbackQuery):
     if not key:
         await callback.answer('❌ Ключ не найден или вы не являетесь его владельцем.', show_alert=True)
         return
-    if not key['client_uuid']:
+    if not key['client_uuid'] and not key.get('sub_id') and not key.get('panel_email'):
         await safe_edit_or_send(callback.message, '📋 <b>Показать ключ</b>\n\n⚠️ Ключ ещё не создан на сервере.\nОбратитесь в поддержку.', reply_markup=key_show_kb(key_id))
         await callback.answer()
         return
@@ -315,17 +316,17 @@ async def key_renew_select_payment(callback: CallbackQuery):
     heleket_enabled = is_heleket_configured()
     from database.requests import is_yookassa_qr_configured
     yookassa_qr = is_yookassa_qr_configured()
-    if not crypto_configured and (not stars_enabled) and (not cards_enabled) and (not yookassa_qr) and (not wata_enabled) and (not platega_enabled) and (not cardlink_enabled) and (not cryptobot_enabled) and (not heleket_enabled) and (not demo_enabled):
+    user_id = get_user_internal_id(telegram_id)
+    balance_cents = get_user_balance(user_id) if user_id else 0
+    show_balance_button = balance_cents > 0
+    if not any([
+        crypto_configured, stars_enabled, cards_enabled, yookassa_qr,
+        wata_enabled, platega_enabled, cardlink_enabled, cryptobot_enabled,
+        heleket_enabled, demo_enabled, show_balance_button,
+    ]):
         await safe_edit_or_send(callback.message, '💳 <b>Продление ключа</b>\n\n😔 Способы оплаты временно недоступны.\nПопробуйте позже.', reply_markup=back_and_home_kb(back_callback=f'key:{key_id}'))
         await callback.answer()
         return
-    user_id = get_user_internal_id(telegram_id)
-    show_balance_button = False
-    if is_referral_enabled() and get_referral_reward_type() == 'balance':
-        if user_id:
-            balance_cents = get_user_balance(user_id)
-            if balance_cents > 0:
-                show_balance_button = True
     await safe_edit_or_send(callback.message, f"💳 <b>Продление ключа</b>\n\n🔑 Ключ: <b>{escape_html(key['display_name'])}</b>\n\nВыберите способ оплаты:", reply_markup=renew_payment_method_kb(key_id=key_id, crypto_configured=crypto_configured, stars_enabled=stars_enabled, cards_enabled=cards_enabled, yookassa_qr_enabled=yookassa_qr, wata_enabled=wata_enabled, platega_enabled=platega_enabled, cardlink_enabled=cardlink_enabled, cryptobot_enabled=cryptobot_enabled, heleket_enabled=heleket_enabled, show_balance_button=show_balance_button, demo_enabled=demo_enabled))
     await callback.answer()
 
@@ -344,10 +345,32 @@ async def key_replace_start_handler(callback: CallbackQuery, state: FSMContext):
     if not key['is_active']:
         await callback.answer('⏳ Срок действия ключа истёк.\nПродлите его перед заменой.', show_alert=True)
         return
-    from database.db_keys import is_traffic_exhausted
+    from database.db_keys import is_traffic_exhausted, get_link_reset_at
     if is_traffic_exhausted(key):
         await callback.answer('📊 Трафик ключа исчерпан.\nПродлите его перед заменой.', show_alert=True)
         return
+    try:
+        cooldown_hours = int(get_setting('link_reset_cooldown_hours', '6') or 0)
+    except (TypeError, ValueError):
+        cooldown_hours = 6
+    if cooldown_hours > 0:
+        last_reset_raw = get_link_reset_at(key_id)
+        if last_reset_raw:
+            try:
+                lr = datetime.fromisoformat(str(last_reset_raw).strip().replace('Z', '+00:00'))
+                if lr.tzinfo is None:
+                    lr = lr.replace(tzinfo=timezone.utc)
+                next_allowed = lr + timedelta(hours=cooldown_hours)
+                now_utc = datetime.now(timezone.utc)
+                if now_utc < next_allowed:
+                    mins_left = max(1, int((next_allowed - now_utc).total_seconds() // 60))
+                    await callback.answer(
+                        f'⏳ Замена ключа доступна раз в {cooldown_hours} ч.\nПодождите ещё ~{mins_left} мин.',
+                        show_alert=True,
+                    )
+                    return
+            except Exception:
+                pass
     tariff_id = key.get('tariff_id')
     servers = get_servers_for_key(tariff_id) if tariff_id else get_active_servers()
     if not servers:
@@ -362,7 +385,7 @@ async def key_replace_start_handler(callback: CallbackQuery, state: FSMContext):
 async def key_replace_server_handler(callback: CallbackQuery, state: FSMContext):
     """Выбор сервера для замены."""
     from database.requests import get_server_by_id, get_key_details_for_user
-    from bot.services.vpn_api import get_client, VPNAPIError, is_subscription_mode
+    from bot.services.vpn_api import get_client, VPNAPIError, is_subscription_mode, filter_client_inbounds
     from bot.keyboards.user import replace_inbound_list_kb, replace_confirm_kb
     from bot.utils.groups import get_servers_for_key
     from database.requests import get_active_servers
@@ -391,7 +414,7 @@ async def key_replace_server_handler(callback: CallbackQuery, state: FSMContext)
         # Минимальная проба сервера (получим inbounds позже при выполнении)
         try:
             client = await get_client(server_id)
-            inbounds = await client.get_inbounds()
+            inbounds = filter_client_inbounds(await client.get_inbounds())
             if not inbounds:
                 await callback.answer('❌ На сервере нет доступных протоколов', show_alert=True)
                 return
@@ -413,7 +436,7 @@ async def key_replace_server_handler(callback: CallbackQuery, state: FSMContext)
 
     try:
         client = await get_client(server_id)
-        inbounds = await client.get_inbounds()
+        inbounds = filter_client_inbounds(await client.get_inbounds())
         if not inbounds:
             await callback.answer('❌ На сервере нет доступных протоколов', show_alert=True)
             return
@@ -453,8 +476,8 @@ _replacing_keys: set = set()
 async def key_replace_execute(callback: CallbackQuery, state: FSMContext):
     """Выполнение замены ключа: сначала новый клиент, затем удаление старого."""
     from database.requests import get_key_details_for_user, get_server_by_id, update_vpn_key_connection
-    from database.db_keys import is_traffic_exhausted
-    from bot.services.vpn_api import get_client, is_subscription_mode
+    from database.db_keys import is_traffic_exhausted, get_link_reset_at, mark_link_reset
+    from bot.services.vpn_api import get_client, is_subscription_mode, filter_client_inbounds
     from bot.handlers.admin.users_keys import generate_unique_email
     from bot.utils.key_sender import send_key_with_qr
     from bot.keyboards.user import key_issued_kb
@@ -476,6 +499,23 @@ async def key_replace_execute(callback: CallbackQuery, state: FSMContext):
         await state.clear()
         await callback.answer('⏳ Ключ неактивен или трафик исчерпан.\nПродлите его перед заменой.', show_alert=True)
         return
+    try:
+        cooldown_hours = int(get_setting('link_reset_cooldown_hours', '6') or 0)
+    except (TypeError, ValueError):
+        cooldown_hours = 6
+    if cooldown_hours > 0:
+        last_reset_raw = get_link_reset_at(key_id)
+        if last_reset_raw:
+            try:
+                lr = datetime.fromisoformat(str(last_reset_raw).strip().replace('Z', '+00:00'))
+                if lr.tzinfo is None:
+                    lr = lr.replace(tzinfo=timezone.utc)
+                if datetime.now(timezone.utc) < lr + timedelta(hours=cooldown_hours):
+                    await state.clear()
+                    await callback.answer('⏳ Лимит частоты замены ключа ещё не истёк.', show_alert=True)
+                    return
+            except Exception:
+                pass
     _replacing_keys.add(key_id)
     await safe_edit_or_send(callback.message, '⏳ Выполняется замена ключа...')
 
@@ -483,52 +523,92 @@ async def key_replace_execute(callback: CallbackQuery, state: FSMContext):
     old_had_sub = bool(current_key.get('sub_id'))
 
     try:
-        # === 1. Остатки трафика и срока ===
+        # === 1. Свежая статистика со старой панели + остатки трафика и срока ===
         new_client = await get_client(new_server_id)
         user_fake_dict = {'telegram_id': telegram_id, 'username': current_key.get('username')}
         new_email = generate_unique_email(user_fake_dict)
         traffic_limit = current_key.get('traffic_limit', 0) or 0
         traffic_used = current_key.get('traffic_used', 0) or 0
+        if (
+            traffic_limit > 0
+            and current_key.get('server_id')
+            and current_key.get('server_active')
+            and current_key.get('panel_email')
+        ):
+            try:
+                old_live_client = await get_client(current_key['server_id'])
+                live_stats = await old_live_client.get_client_stats(current_key['panel_email'])
+                if live_stats:
+                    live_used = int(live_stats.get('up', 0) or 0) + int(live_stats.get('down', 0) or 0)
+                    traffic_used = max(traffic_used, live_used)
+            except Exception as live_err:
+                logger.debug(f"replace live stats fetch key={key_id}: {live_err}")
         if traffic_limit > 0:
             remaining_bytes = max(0, traffic_limit - traffic_used)
+            if remaining_bytes <= 0:
+                await state.clear()
+                await safe_edit_or_send(callback.message, '📊 Трафик ключа исчерпан. Продлите его перед заменой.')
+                return
             limit_gb = remaining_bytes / 1024 ** 3
         else:
             remaining_bytes = 0
             limit_gb = 0
-        expires_at = datetime.fromisoformat(current_key['expires_at'])
-        delta = expires_at - datetime.now()
-        days_left = delta.days
-        if delta.seconds > 0:
-            days_left += 1
+
+        raw_exp = str(current_key['expires_at']).strip().replace('Z', '+00:00')
+        expires_at = datetime.fromisoformat(raw_exp)
+        if expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=timezone.utc)
+        expiry_ms = int(expires_at.timestamp() * 1000)
+        delta = expires_at - datetime.now(timezone.utc)
+        days_left = delta.days + (1 if delta.seconds > 0 else 0)
         if days_left < 1:
             days_left = 1
 
         # === 2. Создание нового (старый пока работает) ===
         if subscription_mode:
-            inbounds = await new_client.get_inbounds()
+            inbounds = filter_client_inbounds(await new_client.get_inbounds())
             if not inbounds:
-                raise RuntimeError('На сервере нет доступных inbound')
+                raise RuntimeError('На сервере нет доступных клиентских inbound')
             new_sub_id = _uuid.uuid4().hex
             min_inb_id = min(inb['id'] for inb in inbounds)
             first_uuid = None
             created = 0
-            for inb in inbounds:
-                try:
-                    flow = await new_client.get_inbound_flow(inb['id'])
-                    res = await new_client.add_client(
-                        inbound_id=inb['id'], email=new_email,
-                        total_gb=limit_gb, expire_days=days_left,
-                        limit_ip=1, enable=True, tg_id=str(telegram_id),
-                        flow=flow, sub_id=new_sub_id,
-                    )
-                    if inb['id'] == min_inb_id:
-                        first_uuid = res['uuid']
-                    created += 1
-                except Exception as e:
-                    logger.warning(
-                        f"replace_execute (subscription): не удалось создать клиента "
-                        f"в inbound {inb['id']}: {e}"
-                    )
+            new_panel_type = (new_server_data.get('panel_type') or 'xui').strip().lower() or 'xui'
+            client_centric = new_panel_type == 'lucx' or (hasattr(new_client, 'uses_client_api') and await new_client.uses_client_api())
+            if client_centric and hasattr(new_client, 'ensure_lucx_client'):
+                inbound_ids = [inb['id'] for inb in inbounds if inb.get('id') is not None]
+                res = await new_client.ensure_lucx_client(
+                    email=new_email,
+                    inbound_ids=inbound_ids,
+                    sub_id=new_sub_id,
+                    expiry_time_ms=expiry_ms,
+                    total_gb_bytes=remaining_bytes if traffic_limit > 0 else 0,
+                    enable=True,
+                    tg_id=str(telegram_id),
+                    limit_ip=1,
+                )
+                first_uuid = res.get('uuid') or new_sub_id
+                new_sub_id = res.get('sub_id') or new_sub_id
+                created = len(inbound_ids)
+            else:
+                for inb in inbounds:
+                    try:
+                        flow = await new_client.get_inbound_flow(inb['id'])
+                        res = await new_client.add_client(
+                            inbound_id=inb['id'], email=new_email,
+                            total_gb=limit_gb, expire_days=days_left,
+                            limit_ip=1, enable=True, tg_id=str(telegram_id),
+                            flow=flow, sub_id=new_sub_id,
+                        )
+                        if inb['id'] == min_inb_id or not first_uuid:
+                            if res.get('uuid'):
+                                first_uuid = res['uuid']
+                        created += 1
+                    except Exception as e:
+                        logger.warning(
+                            f"replace_execute (subscription): не удалось создать клиента "
+                            f"в inbound {inb['id']}: {e}"
+                        )
             if not first_uuid or created == 0:
                 if created:
                     await new_client.delete_clients_by_email_on_server(new_email)
@@ -582,6 +662,7 @@ async def key_replace_execute(callback: CallbackQuery, state: FSMContext):
                     f"не удалён: {e}. Удалите вручную."
                 )
 
+        mark_link_reset(key_id, new_page_token=secrets.token_urlsafe(32))
         await state.clear()
         updated_key = get_key_details_for_user(key_id, telegram_id)
         await send_key_with_qr(callback, updated_key, key_issued_kb(), is_new=True)

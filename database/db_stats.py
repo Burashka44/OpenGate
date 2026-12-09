@@ -86,15 +86,52 @@ def get_users_for_broadcast(filter_type: str) -> List[int]:
 
 def count_users_for_broadcast(filter_type: str) -> int:
     """
-    Считает количество пользователей для рассылки.
-    
-    Args:
-        filter_type: Тип фильтра (см. get_users_for_broadcast)
-    
-    Returns:
-        Количество пользователей
+    Считает количество пользователей для рассылки через SQL COUNT(*).
     """
-    return len(get_users_for_broadcast(filter_type))
+    with get_db() as conn:
+        if filter_type == 'all':
+            cursor = conn.execute("SELECT COUNT(*) as cnt FROM users WHERE is_banned = 0")
+        elif filter_type == 'active':
+            cursor = conn.execute("""
+                SELECT COUNT(DISTINCT u.id) as cnt
+                FROM users u
+                JOIN vpn_keys vk ON u.id = vk.user_id
+                WHERE u.is_banned = 0
+                  AND vk.expires_at > datetime('now')
+            """)
+        elif filter_type == 'inactive':
+            cursor = conn.execute("""
+                SELECT COUNT(*) as cnt
+                FROM users u
+                WHERE u.is_banned = 0
+                  AND u.id NOT IN (
+                      SELECT DISTINCT user_id FROM vpn_keys
+                      WHERE expires_at > datetime('now')
+                  )
+            """)
+        elif filter_type == 'never_paid':
+            cursor = conn.execute("""
+                SELECT COUNT(*) as cnt
+                FROM users u
+                WHERE u.is_banned = 0
+                  AND u.id NOT IN (SELECT DISTINCT user_id FROM vpn_keys)
+            """)
+        elif filter_type == 'expired':
+            cursor = conn.execute("""
+                SELECT COUNT(DISTINCT u.id) as cnt
+                FROM users u
+                JOIN vpn_keys vk ON u.id = vk.user_id
+                WHERE u.is_banned = 0
+                  AND vk.expires_at <= datetime('now')
+                  AND u.id NOT IN (
+                      SELECT DISTINCT user_id FROM vpn_keys
+                      WHERE expires_at > datetime('now')
+                  )
+            """)
+        else:
+            return 0
+        row = cursor.fetchone()
+        return int(row['cnt'] or 0) if row else 0
 
 def get_expiring_keys(days: int) -> List[Dict[str, Any]]:
     """
@@ -122,36 +159,27 @@ def get_expiring_keys(days: int) -> List[Dict[str, Any]]:
         """, (days,))
         return [dict(row) for row in cursor.fetchall()]
 
-def is_notification_sent_today(vpn_key_id: int) -> bool:
+def is_notification_sent_today(vpn_key_id: int, notification_type: str = 'expiry') -> bool:
     """
-    Проверяет, было ли сегодня отправлено уведомление для этого ключа.
-    
-    Args:
-        vpn_key_id: ID VPN-ключа
-    
-    Returns:
-        True если уведомление уже отправлено сегодня
+    Проверяет, было ли сегодня отправлено уведомление указанного типа для этого ключа.
     """
     with get_db() as conn:
         cursor = conn.execute("""
             SELECT 1 FROM notification_log
-            WHERE vpn_key_id = ? AND sent_at = date('now')
-        """, (vpn_key_id,))
+            WHERE vpn_key_id = ? AND sent_at = date('now') AND notification_type = ?
+        """, (vpn_key_id, notification_type))
         return cursor.fetchone() is not None
 
-def log_notification_sent(vpn_key_id: int) -> None:
+def log_notification_sent(vpn_key_id: int, notification_type: str = 'expiry') -> None:
     """
-    Записывает факт отправки уведомления.
-    
-    Args:
-        vpn_key_id: ID VPN-ключа
+    Записывает факт отправки уведомления указанного типа.
     """
     with get_db() as conn:
         conn.execute("""
-            INSERT OR IGNORE INTO notification_log (vpn_key_id, sent_at)
-            VALUES (?, date('now'))
-        """, (vpn_key_id,))
-        logger.debug(f"Записано уведомление для ключа {vpn_key_id}")
+            INSERT OR IGNORE INTO notification_log (vpn_key_id, sent_at, notification_type)
+            VALUES (?, date('now'), ?)
+        """, (vpn_key_id, notification_type))
+        logger.debug(f"Записано уведомление ({notification_type}) для ключа {vpn_key_id}")
 
 def get_keys_stats() -> Dict[str, int]:
     """

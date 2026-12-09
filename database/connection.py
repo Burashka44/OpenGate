@@ -5,18 +5,30 @@
 и async-обёртку, чтобы не блокировать event loop.
 """
 import asyncio
+import os
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable, Optional, TypeVar, Union
 
-# Путь к файлу базы данных
-DB_PATH = Path(__file__).parent / "vpn_bot.db"
+# Путь к файлу базы данных (в Docker переопределяется через DB_PATH=/app/data/vpn_bot.db,
+# чтобы том с данными не перекрывал Python-пакет database/)
+_default_db_path = Path(__file__).parent / "vpn_bot.db"
+DB_PATH = Path(os.environ.get("DB_PATH", "").strip() or _default_db_path)
 
 _T = TypeVar("_T")
 # Отдельный пул для sync SQLite из async-кода
 _DB_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="opengate-db")
+
+
+def _chmod_private(path: Path) -> None:
+    """На POSIX ограничивает права файла БД/бэкапа до 0600."""
+    if os.name != "nt":
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
 
 
 def backup_database(
@@ -41,6 +53,7 @@ def backup_database(
             target.close()
     finally:
         source.close()
+    _chmod_private(dest)
     return dest
 
 
@@ -51,7 +64,12 @@ def get_connection() -> sqlite3.Connection:
     Returns:
         sqlite3.Connection: Соединение с БД
     """
-    conn = sqlite3.connect(DB_PATH, timeout=15)
+    db_path = Path(DB_PATH)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    is_new = not db_path.exists()
+    conn = sqlite3.connect(db_path, timeout=15)
+    if is_new:
+        _chmod_private(db_path)
     conn.row_factory = sqlite3.Row  # Доступ к полям по имени
     conn.execute("PRAGMA foreign_keys = ON")  # Включаем FK
     # WAL: конкурентные чтения при записи (веб-сервер + polling + планировщики)

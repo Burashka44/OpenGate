@@ -103,8 +103,9 @@ async def process_new_key_server_selection(callback: CallbackQuery, state: FSMCo
         return
 
     try:
+        from bot.services.vpn_api import filter_client_inbounds
         client = await get_client(server_id)
-        inbounds = await client.get_inbounds()
+        inbounds = filter_client_inbounds(await client.get_inbounds())
         if not inbounds:
             await callback.answer('❌ На сервере нет доступных протоколов', show_alert=True)
             return
@@ -122,14 +123,22 @@ _configuring_orders: set = set()
 
 
 def _panel_days_left(key_id, fallback: int) -> int:
-    """Дни до expires_at ключа в БД (срок идёт с момента оплаты, а не настройки)."""
-    from datetime import datetime
+    """Дни до expires_at ключа в БД в UTC (срок идёт с момента оплаты, а не настройки)."""
+    from datetime import datetime, timezone
     from database.requests import get_vpn_key_by_id
     key = get_vpn_key_by_id(key_id) if key_id else None
     try:
-        delta = datetime.fromisoformat(str(key['expires_at'])) - datetime.now()
+        raw_exp = str(key['expires_at']).strip()
+        if raw_exp.endswith('Z'):
+            raw_exp = raw_exp[:-1] + '+00:00'
+        exp_dt = datetime.fromisoformat(raw_exp)
+        if exp_dt.tzinfo is None:
+            exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+        delta = exp_dt - datetime.now(timezone.utc)
     except Exception:
         return fallback
+    if delta.total_seconds() <= 0:
+        return 1
     days = delta.days + (1 if delta.seconds > 0 else 0)
     return max(1, days)
 
@@ -213,42 +222,89 @@ async def _process_new_key_subscription_final(callback: CallbackQuery, state: FS
         panel_email = generate_unique_email(user_fake_dict)
         sub_id = _uuid.uuid4().hex
 
+        from datetime import datetime, timezone
+        from database.requests import get_server_by_id, get_vpn_key_by_id
+        from bot.services.vpn_api import filter_client_inbounds
+
+        server_row = get_server_by_id(server_id) or {}
+        panel_type = (server_row.get('panel_type') or 'xui').strip().lower() or 'xui'
+
         client = await get_client(server_id)
-        inbounds = await client.get_inbounds()
+        inbounds = filter_client_inbounds(await client.get_inbounds())
         if not inbounds:
-            raise RuntimeError('На сервере нет доступных inbound')
+            raise RuntimeError('На сервере нет доступных клиентских inbound')
 
         days = _panel_days_left(key_id, order.get('period_days') or order.get('duration_days') or 30)
         _tariff_data = get_tariff_by_id(order['tariff_id'])
         limit_gb = (_tariff_data.get('traffic_limit_gb', 0) or 0) if _tariff_data else 0
+        total_bytes = int(limit_gb * (1024 ** 3)) if limit_gb > 0 else 0
+
+        key_row = get_vpn_key_by_id(key_id) or {}
+        expiry_ms = 0
+        if key_row.get('expires_at'):
+            try:
+                raw_exp = str(key_row['expires_at']).strip().replace('Z', '+00:00')
+                exp_dt = datetime.fromisoformat(raw_exp)
+                if exp_dt.tzinfo is None:
+                    exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+                expiry_ms = int(exp_dt.timestamp() * 1000)
+            except Exception:
+                expiry_ms = 0
+        if expiry_ms <= 0:
+            import time as _time
+            expiry_ms = int((_time.time() + days * 86400) * 1000)
 
         min_inbound_id = min(inb['id'] for inb in inbounds)
         first_uuid = None
         created_count = 0
-        for inb in inbounds:
-            try:
-                flow = await client.get_inbound_flow(inb['id'])
-                res = await client.add_client(
-                    inbound_id=inb['id'],
-                    email=panel_email,
-                    total_gb=limit_gb,
-                    expire_days=days,
-                    limit_ip=1,
-                    enable=True,
-                    tg_id=str(telegram_id),
-                    flow=flow,
-                    sub_id=sub_id,
-                )
-                if inb['id'] == min_inbound_id:
-                    first_uuid = res['uuid']
-                created_count += 1
-            except Exception as e:
-                logger.warning(
-                    f"subscription_final: не удалось создать клиента в inbound {inb['id']} "
-                    f"(key_id={key_id}): {e}. Допустимо — синхронизатор доберёт позже."
-                )
 
-        if created_count == 0 or first_uuid is None:
+        client_centric = panel_type == 'lucx' or (hasattr(client, 'uses_client_api') and await client.uses_client_api())
+        if client_centric and hasattr(client, 'ensure_lucx_client'):
+            inbound_ids = [inb['id'] for inb in inbounds if inb.get('id') is not None]
+            res = await client.ensure_lucx_client(
+                email=panel_email,
+                inbound_ids=inbound_ids,
+                sub_id=sub_id,
+                expiry_time_ms=expiry_ms,
+                total_gb_bytes=total_bytes,
+                enable=True,
+                tg_id=str(telegram_id),
+                limit_ip=1,
+            )
+            first_uuid = res.get('uuid') or sub_id
+            sub_id = res.get('sub_id') or sub_id
+            created_count = len(inbound_ids)
+        else:
+            for inb in inbounds:
+                try:
+                    flow = await client.get_inbound_flow(inb['id'])
+                    res = await client.add_client(
+                        inbound_id=inb['id'],
+                        email=panel_email,
+                        total_gb=limit_gb,
+                        expire_days=days,
+                        limit_ip=1,
+                        enable=True,
+                        tg_id=str(telegram_id),
+                        flow=flow,
+                        sub_id=sub_id,
+                    )
+                    if inb['id'] == min_inbound_id or not first_uuid:
+                        if res.get('uuid'):
+                            first_uuid = res['uuid']
+                    created_count += 1
+                except Exception as e:
+                    logger.warning(
+                        f"subscription_final: не удалось создать клиента в inbound {inb['id']} "
+                        f"(key_id={key_id}): {e}. Допустимо — синхронизатор доберёт позже."
+                    )
+
+        if created_count == 0 or not first_uuid:
+            if created_count > 0:
+                try:
+                    await client.delete_clients_by_email_on_server(panel_email)
+                except Exception:
+                    pass
             raise RuntimeError('Не удалось создать ни одного клиента на сервере')
 
         update_vpn_key_config(

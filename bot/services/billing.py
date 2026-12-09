@@ -165,13 +165,14 @@ async def process_payment_order(order_id: str) -> Tuple[bool, str, Optional[Dict
         (success, message_text, order_data)
     """
     from database.requests import (
-        is_order_already_paid, find_order_by_order_id, complete_order, 
-        extend_vpn_key, create_initial_vpn_key, update_payment_key_id
+        is_order_fulfilled, find_order_by_order_id, complete_order,
+        extend_vpn_key, create_initial_vpn_key, update_payment_key_id,
+        set_key_panel_sync_pending,
     )
-    
-    # 1. Проверка на дубликат (на всякий случай, если вызывающий не проверил)
-    if is_order_already_paid(order_id):
-        # Получаем ордер чтобы вернуть контекст
+    from database.connection import get_connection
+
+    # 1. Идемпотентная проверка фактической выдачи (status='paid' И fulfilled_at IS NOT NULL)
+    if is_order_fulfilled(order_id):
         order = find_order_by_order_id(order_id)
         return True, "✅ Этот платёж уже был обработан ранее.", order
 
@@ -180,18 +181,72 @@ async def process_payment_order(order_id: str) -> Tuple[bool, str, Optional[Dict
     if not order:
         logger.warning(f"Ордер не найден: {order_id}")
         return False, "⚠️ Ордер не найден. Обратитесь в поддержку.", None
-    
-    # 3. Закрываем ордер — атомарный шлюз идемпотентности.
-    # UPDATE ... WHERE status='pending' выполнит выдачу ровно один раз:
-    # проигравший гонку поток увидит status='paid' и НЕ продлит ключ повторно.
-    if not complete_order(order_id):
-        fresh = find_order_by_order_id(order_id)
-        if fresh and fresh['status'] == 'paid':
-            logger.info(f"Order {order_id}: параллельная обработка, выдача уже выполнена")
+
+    # 2b. Защита от оплаты ранее отменённого/вытесненного счёта:
+    # если резерв баланса/скидки уже вернулся пользователю (status='canceled'),
+    # НЕ выдаём ключ со старой скидкой, а зачисляем реально оплаченную сумму на личный баланс.
+    if order.get('status') == 'canceled':
+        from database.requests import add_to_balance
+        from bot.services.user_locks import user_locks
+        usd_rub_rate = await get_usd_rub_rate()
+        ptype = order.get('payment_type') or 'cards'
+        raw_paid = int(order.get('amount_stars') or 0) if ptype == 'stars' else int(order.get('amount_cents') or 0)
+        credit_cents = max(0, convert_to_rub_cents(raw_paid, ptype, usd_rub_rate))
+        conn = get_connection()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            cur = conn.execute(
+                """
+                UPDATE payments
+                SET status = 'paid',
+                    purpose = 'topup',
+                    balance_to_deduct = 0,
+                    balance_reserved = 0,
+                    discount_reserved = 0,
+                    paid_at = CURRENT_TIMESTAMP,
+                    fulfilled_at = CURRENT_TIMESTAMP
+                WHERE order_id = ? AND status = 'canceled'
+                """,
+                (order_id,),
+            )
+            claimed_cancel = cur.rowcount > 0
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+        if not claimed_cancel:
+            fresh = find_order_by_order_id(order_id)
             return True, "✅ Этот платёж уже был обработан ранее.", fresh
-        return False, "❌ Ошибка обновления статуса платежа.", order
-    
-    logger.info(f"Order {order_id} processed (paid)")
+        if credit_cents > 0:
+            async with user_locks[order['user_id']]:
+                add_to_balance(order['user_id'], credit_cents)
+        fresh = find_order_by_order_id(order_id) or order
+        logger.warning(
+            f"Order {order_id} был в статусе canceled при приходе оплаты -> "
+            f"зачислено {credit_cents} коп на баланс user {order['user_id']}"
+        )
+        return True, (
+            f"✅ Счёт был обновлён ранее, поэтому оплаченная сумма "
+            f"<b>{credit_cents / 100:g} ₽</b> зачислена на ваш баланс."
+        ), fresh
+
+    # 3. Переводим pending -> paid (или продолжаем довыдачу, если status уже 'paid', но fulfilled_at IS NULL)
+    if order.get('status') != 'paid':
+        if not complete_order(order_id):
+            fresh = find_order_by_order_id(order_id)
+            if fresh and fresh.get('status') == 'paid':
+                if fresh.get('fulfilled_at'):
+                    logger.info(f"Order {order_id}: параллельная обработка, выдача уже выполнена")
+                    return True, "✅ Этот платёж уже был обработан ранее.", fresh
+                order = fresh
+            else:
+                return False, "❌ Ошибка обновления статуса платежа.", order
+        else:
+            logger.info(f"Order {order_id} processed (paid)")
+    else:
+        logger.info(f"Order {order_id}: уже в статусе paid без fulfilled_at — продолжаем довыдачу")
 
     user_internal_id = order['user_id']
     days = order.get('period_days') or order.get('duration_days') or 30
@@ -238,13 +293,19 @@ async def process_payment_order(order_id: str) -> Tuple[bool, str, Optional[Dict
                 if order.get('tariff_id'):
                     set_key_tariff(order['vpn_key_id'], order['tariff_id'])
                 restore_traffic_limit_in_db(order['vpn_key_id'])
-                await push_key_to_panel(order['vpn_key_id'], reset_traffic=True)
+                pushed = await push_key_to_panel(order['vpn_key_id'], reset_traffic=True)
+                if not pushed:
+                    set_key_panel_sync_pending(order['vpn_key_id'], True, reset_traffic=True)
+                    logger.warning(
+                        f"renew: push_key_to_panel вернул False для key={order['vpn_key_id']} (order={order_id}), поставлено в очередь sync"
+                    )
                 _renewed_key = get_vpn_key_by_id(order['vpn_key_id'])
                 if _renewed_key and _renewed_key.get('sub_id'):
                     await ensure_subscription_keys_on_server(order['vpn_key_id'])
             except Exception as _e:
+                set_key_panel_sync_pending(order['vpn_key_id'], True, reset_traffic=True)
                 logger.warning(
-                    f"renew: panel sync order={order_id} key={order['vpn_key_id']}: {_e}"
+                    f"renew: panel sync order={order_id} key={order['vpn_key_id']}: {_e} (поставлено в очередь sync)"
                 )
 
             return True, f"✅ Оплата прошла успешно!\n\nВаш ключ продлён на {days} дней.", order
@@ -294,29 +355,19 @@ async def process_payment_order(order_id: str) -> Tuple[bool, str, Optional[Dict
 
 async def fulfill_paid_order(order_id: str) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
     """
-    Идемпотентная выдача: process_payment_order + списание balance_to_deduct с ордера.
-    balance_to_deduct списывается атомарно (claim) — без двойного списания при retry/webhook.
+    Идемпотентная выдача: process_payment_order + финализация резерва balance_to_deduct.
+    claim_balance_to_deduct атомарно финализирует balance_reserved (или списывает legacy-остаток),
+    сохраняя balance_to_deduct в ордере для точного расчёта реферального вознаграждения.
     """
-    from database.requests import (
-        find_order_by_order_id, deduct_from_balance, claim_balance_to_deduct,
-    )
-    from bot.services.user_locks import user_locks
+    from database.requests import find_order_by_order_id, claim_balance_to_deduct
 
     success, text, order = await process_payment_order(order_id)
     if not (success and order):
         return success, text, order
 
-    bal = claim_balance_to_deduct(order_id)
-    if bal > 0:
-        user_id = order['user_id']
-        async with user_locks[user_id]:
-            if not deduct_from_balance(user_id, bal):
-                logger.error(
-                    f"Order {order_id}: не удалось списать balance_to_deduct={bal} "
-                    f"после выдачи — требуется ручная проверка"
-                )
-            else:
-                logger.info(f"Order {order_id}: списано balance_to_deduct={bal} коп")
+    claimed_bal = claim_balance_to_deduct(order_id)
+    if claimed_bal > 0:
+        logger.info(f"Order {order_id}: финализировано списание с баланса {claimed_bal} коп")
 
     fresh = find_order_by_order_id(order_id) or order
     return True, text, fresh
@@ -369,26 +420,27 @@ async def pay_referral_once(order: Dict[str, Any]) -> None:
         logger.error(f"pay_referral_once({order_id}) failed: {e}")
 
 
-async def notify_payment_once(bot, order: Dict[str, Any], text: str) -> None:
+async def notify_payment_once(bot, order: Dict[str, Any], text: str) -> bool:
     """
     Уведомляет пользователя в ЛС один раз.
     Для draft: кнопки «Мои ключи» / key_configure — без запуска FSM config.
+    Возвращает True, если уведомление было захвачено именно этим вызовом.
     """
     from database.requests import mark_user_notified, get_user_by_id, find_order_by_order_id
     from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 
     order_id = order.get('order_id')
     if not order_id:
-        return
+        return False
     fresh = find_order_by_order_id(order_id) or order
     if fresh.get('user_notified_at'):
-        return
+        return False
     if not mark_user_notified(order_id):
-        return
+        return False
 
     user = get_user_by_id(fresh['user_id'])
     if not user:
-        return
+        return True
 
     key_id = fresh.get('vpn_key_id')
     rows = [[InlineKeyboardButton(text="🔑 Мои ключи", callback_data="my_keys")]]
@@ -411,11 +463,12 @@ async def notify_payment_once(bot, order: Dict[str, Any], text: str) -> None:
         )
     except Exception as e:
         logger.warning(f"notify_payment_once({order_id}): {e}")
+    return True
 
 
 async def complete_webhook_payment(bot, order_id: str) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
     """
-    Полный post-pay для серверных подтверждений (вебхуки, outbox):
+    Полный post-pay для серверных подтверждений (вебхуки, outbox, poller):
     выдача + списание balance_to_deduct → рефералка → уведомление → алерт админам.
     Каждый шаг идемпотентен, поэтому повтор вебхука безопасен.
     """
@@ -424,12 +477,13 @@ async def complete_webhook_payment(bot, order_id: str) -> Tuple[bool, str, Optio
         return success, text, order
     await pay_referral_once(order)
     if bot:
-        await notify_payment_once(bot, order, text)
-        try:
-            from bot.services.alerts import send_payment_alert
-            await send_payment_alert(bot, order)
-        except Exception as e:
-            logger.debug(f"complete_webhook_payment({order_id}): алерт не отправлен: {e}")
+        first_notify = await notify_payment_once(bot, order, text)
+        if first_notify:
+            try:
+                from bot.services.alerts import send_payment_alert
+                await send_payment_alert(bot, order)
+            except Exception as e:
+                logger.debug(f"complete_webhook_payment({order_id}): алерт не отправлен: {e}")
     return success, text, order
 
 
@@ -638,7 +692,7 @@ async def create_yookassa_qr_payment(
                         "value": f"{amount_rub:.2f}",
                         "currency": "RUB"
                     },
-                    "vat_code": 1,
+                    "vat_code": int(get_setting('yookassa_vat_code', '1') or 1),
                     "payment_mode": "full_prepayment",
                     "payment_subject": "service"
                 }
@@ -1587,16 +1641,22 @@ async def apply_promo_effect(user_id: int, promo: Dict[str, Any]) -> str:
     if promo_type == 'days':
         key_id = add_days_to_first_active_key(user_id, value)
         if key_id:
+            from database.requests import set_key_panel_sync_pending
             try:
                 from bot.services.vpn_api import push_key_to_panel
-                await push_key_to_panel(key_id, reset_traffic=False)
+                pushed = await push_key_to_panel(key_id, reset_traffic=False)
+                if not pushed:
+                    set_key_panel_sync_pending(key_id, True, reset_traffic=False)
+                    return (
+                        f"✅ Промокод активирован!\n\n📅 Ключ продлён на <b>{value} дн.</b> "
+                        f"(синхронизация с сервером будет выполнена автоматически в течение нескольких минут)."
+                    )
             except Exception as e:
                 logger.error(f"promo days: push_key_to_panel({key_id}) failed: {e}")
-                from bot.services.alerts import send_admin_alert
-                # bot may not be available here — log only; caller can alert
+                set_key_panel_sync_pending(key_id, True, reset_traffic=False)
                 return (
-                    f"✅ Промокод активирован!\n\n📅 Ключ продлён на <b>{value} дн.</b> в базе, "
-                    f"но синхронизация с панелью не удалась. Обратитесь в поддержку."
+                    f"✅ Промокод активирован!\n\n📅 Ключ продлён на <b>{value} дн.</b> "
+                    f"(синхронизация с сервером поставлена в очередь)."
                 )
             return f"✅ Промокод активирован!\n\n📅 Ваш ключ продлён на <b>{value} дн.</b>"
         return (
@@ -1738,10 +1798,13 @@ async def process_referral_reward(
             if reward_days > 0:
                 key_id = add_days_to_first_active_key(referrer_id, reward_days)
                 if key_id:
+                    from database.requests import set_key_panel_sync_pending
                     try:
                         from bot.services.vpn_api import push_key_to_panel
-                        await push_key_to_panel(key_id, reset_traffic=False)
+                        if not await push_key_to_panel(key_id, reset_traffic=False):
+                            set_key_panel_sync_pending(key_id, True, reset_traffic=False)
                     except Exception as e:
+                        set_key_panel_sync_pending(key_id, True, reset_traffic=False)
                         logger.error(
                             f"referral days: push_key_to_panel({key_id}) failed: {e}"
                         )
@@ -1800,6 +1863,14 @@ async def complete_payment_flow(
         if success and order:
             await state.update_data(balance_to_deduct=0, remaining_cents=0)
             await pay_referral_once(order)
+            from database.requests import mark_user_notified
+            first_notify = mark_user_notified(order_id)
+            if first_notify and getattr(message, 'bot', None):
+                try:
+                    from bot.services.alerts import send_payment_alert
+                    await send_payment_alert(message.bot, order)
+                except Exception as alert_err:
+                    logger.debug(f"complete_payment_flow({order_id}): alert error: {alert_err}")
             await finalize_payment_ui(message, state, text, order, user_id=telegram_id)
         else:
             await message.answer(text, reply_markup=home_only_kb(), parse_mode='HTML')

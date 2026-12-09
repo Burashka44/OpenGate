@@ -42,11 +42,15 @@ async def cardlink_pay_create(callback: CallbackQuery):
     """Создаёт счёт Cardlink для нового ключа и отправляет QR-фото."""
     from database.requests import (
         get_tariff_by_id, get_user_internal_id, create_pending_order_from_tariff,
-        save_cardlink_bill_id
+        save_cardlink_bill_id, is_maintenance_mode, cancel_pending_order,
     )
     from bot.services.billing import create_cardlink_payment
     from bot.keyboards.user import cardlink_qr_kb
     from bot.keyboards.admin import home_only_kb
+
+    if is_maintenance_mode():
+        await callback.answer('🚧 Технические работы. Оплата временно приостановлена.', show_alert=True)
+        return
 
     tariff_id = int(callback.data.split(':')[1])
     tariff = get_tariff_by_id(tariff_id)
@@ -104,6 +108,7 @@ async def cardlink_pay_create(callback: CallbackQuery):
             force_new=True
         )
     except (ValueError, RuntimeError) as e:
+        cancel_pending_order(order_id)
         logger.error(f'Ошибка создания Cardlink-счёта: {e}')
         await safe_edit_or_send(
             callback.message,
@@ -143,11 +148,15 @@ async def renew_cardlink_create(callback: CallbackQuery):
     """Создаёт счёт Cardlink для продления ключа."""
     from database.requests import (
         get_tariff_by_id, get_user_internal_id, create_pending_order_from_tariff,
-        save_cardlink_bill_id, get_key_details_for_user
+        save_cardlink_bill_id, get_key_details_for_user, is_maintenance_mode, cancel_pending_order,
     )
     from bot.services.billing import create_cardlink_payment
     from bot.keyboards.user import cardlink_qr_kb
     from bot.keyboards.admin import home_only_kb
+
+    if is_maintenance_mode():
+        await callback.answer('🚧 Технические работы. Продление временно приостановлено.', show_alert=True)
+        return
 
     parts = callback.data.split(':')
     key_id = int(parts[1])
@@ -209,6 +218,7 @@ async def renew_cardlink_create(callback: CallbackQuery):
             force_new=True
         )
     except (ValueError, RuntimeError) as e:
+        cancel_pending_order(order_id)
         logger.error(f'Ошибка Cardlink (продление): {e}')
         await safe_edit_or_send(
             callback.message,
@@ -242,28 +252,30 @@ async def _run_cardlink_check(message, state: FSMContext, order_id: str,
     переходом по cl_Success / cl_Fail / cl_Result (без callback).
     """
     import time
-    from database.requests import find_order_by_order_id, is_order_already_paid, update_payment_type
+    from database.requests import (
+        find_order_by_order_id, is_order_fulfilled, update_payment_type,
+        get_user_internal_id, cancel_pending_order,
+    )
     from bot.services.billing import check_cardlink_payment_status, complete_payment_flow
     from bot.keyboards.admin import home_only_kb
 
-    if is_order_already_paid(order_id):
-        order = find_order_by_order_id(order_id)
-        if order:
-            await finalize_payment_ui(
-                message, state,
-                '✅ Оплата уже была обработана ранее.',
-                order, user_id=telegram_id
-            )
-        if callback:
-            await callback.answer()
-        return
-
     order = find_order_by_order_id(order_id)
-    if not order:
+    current_uid = get_user_internal_id(telegram_id)
+    if not order or not current_uid or order.get('user_id') != current_uid:
         if callback:
             await callback.answer('❌ Ордер не найден', show_alert=True)
         else:
             await safe_edit_or_send(message, '❌ Ордер не найден', reply_markup=home_only_kb())
+        return
+
+    if is_order_fulfilled(order_id):
+        await finalize_payment_ui(
+            message, state,
+            '✅ Оплата уже была обработана ранее.',
+            order, user_id=telegram_id
+        )
+        if callback:
+            await callback.answer()
         return
 
     bill_id = order.get('cardlink_bill_id')
@@ -322,6 +334,7 @@ async def _run_cardlink_check(message, state: FSMContext, order_id: str,
             referral_amount=0
         )
     elif status == 'canceled':
+        cancel_pending_order(order_id)
         await safe_edit_or_send(
             message,
             '❌ <b>Платёж отменён</b>\n\nПохоже, платёж был отменён.\nПопробуйте снова выбрать тариф.',

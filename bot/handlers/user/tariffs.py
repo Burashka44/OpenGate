@@ -1,6 +1,6 @@
 import logging
 from aiogram import Router, F
-from aiogram.types import CallbackQuery
+from aiogram.types import CallbackQuery, InlineKeyboardButton
 from bot.utils.text import safe_edit_or_send
 
 logger = logging.getLogger(__name__)
@@ -16,8 +16,7 @@ async def buy_key_handler(callback: CallbackQuery):
         is_yookassa_qr_configured, is_wata_configured, is_platega_configured,
         is_cardlink_configured, is_cryptobot_configured, is_heleket_configured,
         is_demo_payment_enabled, is_maintenance_mode,
-        get_user_internal_id, create_pending_order,
-        get_setting,
+        get_user_internal_id, get_user_balance, release_user_pending_holds,
     )
     from bot.utils.page_renderer import render_page
     from bot.keyboards.admin import home_only_kb
@@ -45,8 +44,17 @@ async def buy_key_handler(callback: CallbackQuery):
     heleket_enabled = is_heleket_configured()
     demo_enabled = is_demo_payment_enabled()
 
-    # Проверка: хотя бы один способ оплаты настроен
-    if not crypto_configured and not stars_enabled and not cards_enabled and not yookassa_qr and not wata_enabled and not platega_enabled and not cardlink_enabled and not cryptobot_enabled and not heleket_enabled and not demo_enabled:
+    user_id = get_user_internal_id(telegram_id)
+    if user_id:
+        release_user_pending_holds(user_id)
+    has_balance = bool(user_id and get_user_balance(user_id) > 0)
+
+    # Проверка: хотя бы один способ оплаты настроен (или есть баланс)
+    if not any([
+        crypto_configured, stars_enabled, cards_enabled, yookassa_qr,
+        wata_enabled, platega_enabled, cardlink_enabled, cryptobot_enabled,
+        heleket_enabled, demo_enabled, has_balance,
+    ]):
         await safe_edit_or_send(
             callback.message,
             '💳 <b>Купить ключ</b>\n\n😔 К сожалению, сейчас оплата недоступна.\n\nПопробуйте позже или обратитесь в поддержку.',
@@ -55,21 +63,19 @@ async def buy_key_handler(callback: CallbackQuery):
         await callback.answer()
         return
 
-    # Создаём pending order для контекста system-кнопок
-    user_id = get_user_internal_id(telegram_id)
-    order_id = None
-    if user_id:
-        (_, order_id) = create_pending_order(user_id=user_id, tariff_id=None, payment_type=None, vpn_key_id=None)
-
-    # Контекст для system-кнопок оплаты
+    # Контекст для system-кнопок оплаты (ордер создаётся в момент выбора тарифа, без пустых сирот)
     context = {
-        'order_id': order_id,
+        'order_id': None,
         'telegram_id': telegram_id,
     }
+    extra_buttons = None
+    if cryptobot_enabled or heleket_enabled:
+        extra_buttons = [[InlineKeyboardButton(text='💎 Пополнить баланс', callback_data='topup_menu')]]
 
     await render_page(
         callback,
         page_key='prepayment',
         context=context,
+        append_buttons=extra_buttons,
     )
     await callback.answer()

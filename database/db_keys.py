@@ -43,6 +43,9 @@ __all__ = [
     'get_link_reset_at',
     'mark_link_reset',
     'set_key_access_password',
+    'set_key_panel_sync_pending',
+    'get_keys_pending_panel_sync',
+    'get_user_keys_with_servers_by_telegram_id',
 ]
 
 def get_user_vpn_keys(user_id: int) -> List[Dict[str, Any]]:
@@ -89,7 +92,7 @@ def get_vpn_key_by_id(key_id: int) -> Optional[Dict[str, Any]]:
                 s.login, s.password, s.protocol, s.api_token,
                 s.panel_type, s.public_host, s.extra_config,
                 s.is_active as server_active,
-                u.telegram_id, u.username
+                u.telegram_id, u.username, u.is_banned
             FROM vpn_keys vk
             LEFT JOIN tariffs t ON vk.tariff_id = t.id
             LEFT JOIN servers s ON vk.server_id = s.id
@@ -765,22 +768,33 @@ def get_user_by_panel_email(email: str) -> Optional[Dict[str, Any]]:
 
 def ensure_page_token(key_id: int) -> Optional[str]:
     """
-    Возвращает page_token ключа, генерируя его при первом обращении.
+    Возвращает page_token ключа, атомарно генерируя его при первом обращении.
 
     Токен независим от sub_id панели — его можно ревокать (mark_link_reset)
     без пересоздания клиента на панели.
     """
     with get_db() as conn:
-        cursor = conn.execute("SELECT page_token FROM vpn_keys WHERE id = ?", (key_id,))
-        row = cursor.fetchone()
+        row = conn.execute("SELECT page_token FROM vpn_keys WHERE id = ?", (key_id,)).fetchone()
         if not row:
             return None
         if row['page_token']:
             return row['page_token']
-        # urlsafe ~43 символа энтропии; старые 24-символьные токены остаются валидными
-        token = secrets.token_urlsafe(32)
-        conn.execute("UPDATE vpn_keys SET page_token = ? WHERE id = ?", (token, key_id))
-        return token
+        for _ in range(5):
+            token = secrets.token_urlsafe(32)
+            try:
+                cur = conn.execute(
+                    "UPDATE vpn_keys SET page_token = ? WHERE id = ? AND page_token IS NULL",
+                    (token, key_id),
+                )
+                if cur.rowcount > 0:
+                    return token
+                again = conn.execute(
+                    "SELECT page_token FROM vpn_keys WHERE id = ?", (key_id,)
+                ).fetchone()
+                return again['page_token'] if again else None
+            except sqlite3.IntegrityError:
+                continue
+        return None
 
 
 def get_key_by_page_token(token: str) -> Optional[Dict[str, Any]]:
@@ -790,7 +804,7 @@ def get_key_by_page_token(token: str) -> Optional[Dict[str, Any]]:
     with get_db() as conn:
         cursor = conn.execute("""
             SELECT vk.*, t.name as tariff_name, t.duration_days,
-                   u.telegram_id, s.name as server_name
+                   u.telegram_id, u.is_banned, s.name as server_name
             FROM vpn_keys vk
             LEFT JOIN tariffs t ON vk.tariff_id = t.id
             LEFT JOIN users u ON vk.user_id = u.id
@@ -826,6 +840,7 @@ def get_auto_renewable_keys(days_before: int = 1) -> List[Dict[str, Any]]:
             JOIN tariffs t ON vk.tariff_id = t.id
             JOIN users u ON vk.user_id = u.id
             WHERE vk.auto_renew = 1
+              AND COALESCE(u.is_banned, 0) = 0
               AND vk.expires_at > datetime('now')
               AND vk.expires_at <= datetime('now', '+' || ? || ' days')
         """, (days_before,))
@@ -862,3 +877,65 @@ def set_key_access_password(key_id: int, password: str) -> None:
             "UPDATE vpn_keys SET access_password = ? WHERE id = ?",
             (password, key_id)
         )
+
+
+def set_key_panel_sync_pending(
+    key_id: int,
+    pending: bool,
+    reset_traffic: bool = False,
+) -> None:
+    """Ставит или снимает флаг отложенной синхронизации ключа с VPN-панелью."""
+    with get_db() as conn:
+        if pending:
+            conn.execute(
+                """
+                UPDATE vpn_keys
+                SET panel_sync_pending = 1,
+                    panel_reset_pending = CASE WHEN ? THEN 1 ELSE panel_reset_pending END
+                WHERE id = ?
+                """,
+                (1 if reset_traffic else 0, key_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE vpn_keys SET panel_sync_pending = 0, panel_reset_pending = 0 WHERE id = ?",
+                (key_id,),
+            )
+
+
+def get_keys_pending_panel_sync(limit: int = 50) -> List[Dict[str, Any]]:
+    """Возвращает ключи с незавершённым пушем на панель (после сбоя сети/панели)."""
+    with get_db() as conn:
+        rows = conn.execute(
+            """
+            SELECT vk.id, vk.panel_reset_pending, vk.sub_id
+            FROM vpn_keys vk
+            JOIN servers s ON s.id = vk.server_id
+            WHERE vk.panel_sync_pending = 1
+              AND s.is_active = 1
+              AND vk.panel_email IS NOT NULL
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def get_user_keys_with_servers_by_telegram_id(telegram_id: int) -> List[Dict[str, Any]]:
+    """Все настроенные ключи пользователя на активных серверах (для ban/unban)."""
+    with get_db() as conn:
+        rows = conn.execute(
+            """
+            SELECT vk.*, s.name as server_name, s.host, s.port, s.web_base_path,
+                   s.login, s.password, s.protocol, s.api_token, s.panel_type,
+                   s.public_host, s.extra_config, s.is_active as server_active
+            FROM vpn_keys vk
+            JOIN users u ON u.id = vk.user_id
+            JOIN servers s ON s.id = vk.server_id
+            WHERE u.telegram_id = ?
+              AND vk.panel_email IS NOT NULL
+              AND s.is_active = 1
+            """,
+            (telegram_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]

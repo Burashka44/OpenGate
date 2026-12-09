@@ -2,8 +2,8 @@
 !README.MD
 !.gitignore
 
-# Explicitly ignore these (redundant due to * but good for clarity/overrides if I change * later)
-config.py
+# Explicitly ignore root config and runtime/cache directories
+/config.py
 logs/
 *.log
 docs/
@@ -11,7 +11,10 @@ results.md
 AGENTS.md
 .agents/
 tmp/
+data/
 **/__pycache__/
+.pytest_cache/
+.ruff_cache/
 .vscode
 
 # База данных (создаётся автоматически при запуске)

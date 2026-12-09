@@ -107,8 +107,10 @@ normalize_repo_files() {
 # Каталоги, которые systemd ReadWritePaths требует ДО старта (ProtectSystem=strict)
 ensure_runtime_dirs() {
     mkdir -p "$INSTALL_DIR/database" "$INSTALL_DIR/logs" "$INSTALL_DIR/backup"
+    chmod 700 "$INSTALL_DIR/database" "$INSTALL_DIR/backup" 2>/dev/null || true
     # Опциональный env-файл для unit EnvironmentFile=-...
     if [ ! -f "$INSTALL_DIR/opengate.env" ]; then
+        umask 077
         cat > "$INSTALL_DIR/opengate.env" <<'EOF'
 # Опционально: переопределения для systemd EnvironmentFile
 # BOT_TOKEN=
@@ -116,8 +118,16 @@ ensure_runtime_dirs() {
 # WEB_BIND_HOST=127.0.0.1
 # REQUIRE_REDIS_FSM=0
 # ALLOW_FORCE_GIT_RESET=0
+# BACKUP_ZIP_PASSWORD=
 EOF
     fi
+    chmod 600 "$INSTALL_DIR/opengate.env" 2>/dev/null || true
+    if [ -f "$INSTALL_DIR/config.py" ]; then
+        chmod 600 "$INSTALL_DIR/config.py" 2>/dev/null || true
+    fi
+    for dbf in "$INSTALL_DIR"/database/*.db "$INSTALL_DIR"/database/*.db-wal "$INSTALL_DIR"/database/*.db-shm; do
+        [ -e "$dbf" ] && chmod 600 "$dbf" 2>/dev/null || true
+    done
     chown -R "$RUN_USER:$RUN_USER" \
         "$INSTALL_DIR/database" "$INSTALL_DIR/logs" "$INSTALL_DIR/backup" "$INSTALL_DIR/opengate.env" \
         2>/dev/null || true
@@ -170,18 +180,26 @@ ask_config() {
     print_ok "Данные получены"
 }
 
-# Создание/обновление config.py
+# Создание/обновление config.py (без sed-инъекций и с правами 0600)
 write_config() {
     if [ "$NEED_WRITE_CONFIG" != "1" ]; then
         return 0
     fi
 
-    cp "$INSTALL_DIR/config.py.example" "$INSTALL_DIR/config.py"
+    install -m 600 "$INSTALL_DIR/config.py.example" "$INSTALL_DIR/config.py"
+    python3 - "$INSTALL_DIR/config.py" "$BOT_TOKEN" "$ADMIN_ID" <<'PY'
+import json, pathlib, sys
+cfg_path = pathlib.Path(sys.argv[1])
+token = sys.argv[2]
+admin_id = int(sys.argv[3])
+text = cfg_path.read_text(encoding="utf-8")
+text = text.replace('"ВАШ_ТОКЕН_БОТА"', json.dumps(token))
+text = text.replace("12345678", str(admin_id), 1)
+cfg_path.write_text(text, encoding="utf-8")
+PY
+    chmod 600 "$INSTALL_DIR/config.py"
 
-    sed -i "s|\"ВАШ_ТОКЕН_БОТА\"|\"$BOT_TOKEN\"|g" "$INSTALL_DIR/config.py"
-    sed -i "s|12345678|$ADMIN_ID|g" "$INSTALL_DIR/config.py"
-
-    print_ok "config.py создан с вашими настройками"
+    print_ok "config.py создан с вашими настройками (0600)"
 }
 
 # Установка системных пакетов
@@ -307,26 +325,29 @@ do_install() {
             return 0
         fi
         systemctl stop opengate 2>/dev/null || true
-        # Сохраняем config.py и базу данных
+        # Безопасный приватный временный каталог (0700) вместо предсказуемых путей в /tmp
+        TMP_BACKUP_DIR="$(mktemp -d -p /tmp opengate_reinstall.XXXXXXXXXX)"
+        chmod 700 "$TMP_BACKUP_DIR"
         if [ -f "$INSTALL_DIR/config.py" ]; then
-            cp "$INSTALL_DIR/config.py" /tmp/opengate_config_backup.py
+            install -m 600 "$INSTALL_DIR/config.py" "$TMP_BACKUP_DIR/config.py"
             BACKUP_CONFIG=1
         fi
         if [ -f "$INSTALL_DIR/database/vpn_bot.db" ]; then
             # Консистентный снимок через sqlite3.backup (WAL-safe)
-            if python3 - "$INSTALL_DIR/database/vpn_bot.db" /tmp/opengate_db_backup.db <<'PY'
-import sqlite3, sys
+            if python3 - "$INSTALL_DIR/database/vpn_bot.db" "$TMP_BACKUP_DIR/vpn_bot.db" <<'PY'
+import os, sqlite3, sys
 src, dst = sys.argv[1], sys.argv[2]
 s = sqlite3.connect(src)
 d = sqlite3.connect(dst)
 with d:
     s.backup(d)
 d.close(); s.close()
+os.chmod(dst, 0o600)
 PY
             then
                 BACKUP_DB=1
             else
-                cp "$INSTALL_DIR/database/vpn_bot.db" /tmp/opengate_db_backup.db
+                install -m 600 "$INSTALL_DIR/database/vpn_bot.db" "$TMP_BACKUP_DIR/vpn_bot.db"
                 BACKUP_DB=1
             fi
         fi
@@ -364,17 +385,19 @@ PY
     fi
 
     # Восстановление backup'ов при переустановке
-    if [ "$BACKUP_CONFIG" = "1" ] && [ -f "/tmp/opengate_config_backup.py" ]; then
-        cp /tmp/opengate_config_backup.py "$INSTALL_DIR/config.py"
-        rm /tmp/opengate_config_backup.py
-        print_ok "config.py восстановлен из резервной копии"
-        NEED_WRITE_CONFIG=0
-    fi
-    if [ "$BACKUP_DB" = "1" ] && [ -f "/tmp/opengate_db_backup.db" ]; then
-        mkdir -p "$INSTALL_DIR/database"
-        cp /tmp/opengate_db_backup.db "$INSTALL_DIR/database/vpn_bot.db"
-        rm /tmp/opengate_db_backup.db
-        print_ok "База данных восстановлена из резервной копии"
+    if [ -n "${TMP_BACKUP_DIR:-}" ] && [ -d "$TMP_BACKUP_DIR" ]; then
+        if [ "${BACKUP_CONFIG:-0}" = "1" ] && [ -f "$TMP_BACKUP_DIR/config.py" ]; then
+            install -m 600 "$TMP_BACKUP_DIR/config.py" "$INSTALL_DIR/config.py"
+            print_ok "config.py восстановлен из резервной копии"
+            NEED_WRITE_CONFIG=0
+        fi
+        if [ "${BACKUP_DB:-0}" = "1" ] && [ -f "$TMP_BACKUP_DIR/vpn_bot.db" ]; then
+            mkdir -p "$INSTALL_DIR/database"
+            chmod 700 "$INSTALL_DIR/database"
+            install -m 600 "$TMP_BACKUP_DIR/vpn_bot.db" "$INSTALL_DIR/database/vpn_bot.db"
+            print_ok "База данных восстановлена из резервной копии"
+        fi
+        rm -rf "$TMP_BACKUP_DIR"
     fi
 
     # Запись config.py

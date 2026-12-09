@@ -18,10 +18,12 @@ import hmac
 import html
 import json
 import logging
+import os
+import secrets
 import time
 from collections import defaultdict, deque
-from datetime import datetime
-from typing import Deque, Dict, Optional
+from datetime import datetime, timezone
+from typing import Any, Deque, Dict, Optional
 
 from aiohttp import web
 
@@ -29,9 +31,30 @@ logger = logging.getLogger(__name__)
 
 BOT_APP_KEY = web.AppKey("bot", object)
 
-# Простой rate-limit для /qr (IP → timestamps)
+# Простой rate-limit для /qr (IP → timestamps), с ограничением памяти
 _QR_HITS: Dict[str, Deque[float]] = defaultdict(deque)
 _QR_LIMIT_PER_MIN = 30
+_QR_MAX_IPS = 2000
+_QR_FALLBACK_SECRET = secrets.token_bytes(32)
+
+
+def _get_qr_secret() -> bytes:
+    """Ключ HMAC для подписи параметров /qr (защита от open-QR фишинга и CPU DoS)."""
+    env_tok = os.environ.get("BOT_TOKEN", "").strip()
+    if env_tok:
+        return hashlib.sha256(f"opengate-qr:{env_tok}".encode("utf-8")).digest()
+    try:
+        from config import BOT_TOKEN
+        if BOT_TOKEN:
+            return hashlib.sha256(f"opengate-qr:{BOT_TOKEN}".encode("utf-8")).digest()
+    except Exception:
+        pass
+    return _QR_FALLBACK_SECRET
+
+
+def _sign_qr_data(data: str) -> str:
+    """Возвращает 32-символьный hex HMAC-SHA256 для строки QR."""
+    return hmac.new(_get_qr_secret(), data.encode("utf-8"), hashlib.sha256).hexdigest()[:32]
 
 # Фоновые задачи вебхуков (сильные ссылки + лог исключений)
 _background_tasks: set = set()
@@ -171,8 +194,9 @@ def _build_sub_block(sub_url: Optional[str]) -> str:
     import urllib.parse
     safe_url = html.escape(sub_url, quote=True)
     encoded = urllib.parse.quote(sub_url, safe='')
+    sig = _sign_qr_data(sub_url)
     b64 = base64.b64encode(sub_url.encode()).decode()
-    qr_src = f"/qr?data={encoded}"
+    qr_src = f"/qr?data={encoded}&amp;sig={sig}"
     return f"""
   <div class="card">
     <div class="qr"><img src="{qr_src}" alt="QR"></div>
@@ -193,7 +217,7 @@ async def handle_sub_page(request: web.Request) -> web.Response:
     """GET /sub/{token} — subscription page ключа."""
     from database.requests import get_key_by_page_token
     from bot.services.vpn_api import get_subscription_url_for_key, format_traffic
-    from database.db_keys import is_key_active
+    from database.db_keys import is_key_active, is_traffic_exhausted
 
     token = request.match_info.get('token', '')
     if not token or len(token) < 24 or len(token) > 128:
@@ -202,15 +226,32 @@ async def handle_sub_page(request: web.Request) -> web.Response:
     if not key:
         return web.Response(status=404, text="Not found")
 
-    active = is_key_active(key)
+    is_banned = bool(key.get('is_banned'))
+    exhausted = is_traffic_exhausted(key)
+    time_active = is_key_active(key)
+    active = time_active and not is_banned and not exhausted
 
-    # Срок действия
+    if is_banned:
+        status_text = "Заблокирована"
+    elif not time_active:
+        status_text = "Неактивна"
+    elif exhausted:
+        status_text = "Трафик исчерпан"
+    else:
+        status_text = "Активна"
+
+    # Срок действия (UTC-aware)
     days_left = "—"
     expires_str = "—"
     try:
-        expires = datetime.fromisoformat(str(key['expires_at']).replace('Z', ''))
-        expires_str = expires.strftime("%d.%m.%Y %H:%M")
-        delta = expires - datetime.now()
+        raw_exp = str(key['expires_at']).strip()
+        if raw_exp.endswith('Z'):
+            raw_exp = raw_exp[:-1] + '+00:00'
+        expires = datetime.fromisoformat(raw_exp)
+        if expires.tzinfo is None:
+            expires = expires.replace(tzinfo=timezone.utc)
+        expires_str = expires.strftime("%d.%m.%Y %H:%M UTC")
+        delta = expires - datetime.now(timezone.utc)
         days_left = f"{max(0, delta.days)} дн." if delta.total_seconds() > 0 else "истёк"
     except Exception:
         pass
@@ -228,28 +269,40 @@ async def handle_sub_page(request: web.Request) -> web.Response:
             f'<div class="bar"><i></i></div>'
         )
 
-    sub_url = await get_subscription_url_for_key(key)
+    sub_url = await get_subscription_url_for_key(key) if active else None
 
     key_name = html.escape(str(key.get('custom_name') or f"#{key['id']}"))
     page_html = _SUB_PAGE_TEMPLATE.format(
         title=html.escape(str(key.get('server_name') or "VPN")),
         key_name=key_name,
         status_class="ok" if active else "bad",
-        status_text="Активна" if active else "Неактивна",
+        status_text=status_text,
         expires_at=html.escape(expires_str),
         days_left=html.escape(days_left),
         traffic_block=traffic_block,
         traffic_pct=traffic_pct,
         sub_block=_build_sub_block(sub_url if active else None),
-        updated_at=html.escape(datetime.now().strftime("%d.%m.%Y %H:%M")),
+        updated_at=html.escape(datetime.now(timezone.utc).strftime("%d.%m.%Y %H:%M UTC")),
     )
-    return web.Response(text=page_html, content_type='text/html')
+    return web.Response(
+        status=403 if is_banned else 200,
+        text=page_html,
+        content_type='text/html',
+    )
 
 
 async def handle_qr(request: web.Request) -> web.Response:
-    """GET /qr?data=... — PNG QR-код (для subscription page)."""
+    """GET /qr?data=...&sig=... — подписанный PNG QR-код (для subscription page)."""
     peer = _client_ip(request)
     now = time.monotonic()
+
+    if len(_QR_HITS) >= _QR_MAX_IPS and peer not in _QR_HITS:
+        stale_ips = [ip for ip, dq in _QR_HITS.items() if not dq or (now - dq[-1] > 60.0)]
+        for ip in stale_ips:
+            _QR_HITS.pop(ip, None)
+        if len(_QR_HITS) >= _QR_MAX_IPS:
+            _QR_HITS.pop(next(iter(_QR_HITS)), None)
+
     q = _QR_HITS[peer]
     while q and now - q[0] > 60.0:
         q.popleft()
@@ -258,11 +311,20 @@ async def handle_qr(request: web.Request) -> web.Response:
     q.append(now)
 
     data = request.query.get('data', '')
+    sig = request.query.get('sig', '')
     if not data or len(data) > 2048:
         return web.Response(status=400, text="Bad request")
+    expected_sig = _sign_qr_data(data)
+    if not sig or len(sig) != len(expected_sig) or not hmac.compare_digest(expected_sig, sig):
+        return web.Response(status=403, text="Forbidden")
+
     from bot.utils.key_generator import generate_qr_code
-    png = generate_qr_code(data)
-    return web.Response(body=png, content_type='image/png')
+    png = await asyncio.to_thread(generate_qr_code, data)
+    return web.Response(
+        body=png,
+        content_type='image/png',
+        headers={"Cache-Control": "private, max-age=300"},
+    )
 
 
 # ============================================================================
@@ -336,6 +398,67 @@ def _heleket_sign_ok(raw_body: bytes, api_key: str, data: dict) -> bool:
     return False
 
 
+def _validate_webhook_order(
+    provider: str,
+    order_id: str,
+    invoice_id: Optional[str],
+    paid_rub_raw: Optional[Any],
+    currency: Optional[str],
+) -> bool:
+    """
+    Сверяет входящий платёжный вебхук с ордером в БД:
+    провайдер, ID инвойса, валюта (RUB) и сумма в копейках.
+    """
+    from database.requests import find_order_by_order_id
+
+    if not order_id:
+        return False
+    order = find_order_by_order_id(order_id)
+    if not order:
+        logger.warning(f"Webhook {provider}: ордер {order_id} не найден в БД")
+        return False
+
+    order_ptype = (order.get('payment_type') or '').strip().lower()
+    if order_ptype and order_ptype != provider:
+        logger.error(
+            f"Webhook {provider}: несовпадение payment_type для {order_id} (в ордере '{order_ptype}')"
+        )
+        return False
+
+    saved_inv = str(order.get('provider_invoice_id') or '').strip()
+    if saved_inv and saved_inv != 'reserved' and invoice_id and saved_inv != str(invoice_id).strip():
+        logger.error(
+            f"Webhook {provider}: несовпадение invoice_id для {order_id}: "
+            f"ожидалось '{saved_inv}', получено '{invoice_id}'"
+        )
+        return False
+
+    if currency and str(currency).strip().upper() != 'RUB':
+        logger.error(
+            f"Webhook {provider}: неверная валюта '{currency}' для {order_id} (ожидался RUB)"
+        )
+        return False
+
+    expected_cents = int(order.get('amount_cents') or 0)
+    if expected_cents > 0:
+        if paid_rub_raw is None or str(paid_rub_raw).strip() == '':
+            logger.error(f"Webhook {provider}: отсутствует сумма платежа для {order_id}")
+            return False
+        try:
+            paid_cents = int(round(float(str(paid_rub_raw).strip()) * 100))
+        except (ValueError, TypeError):
+            logger.error(f"Webhook {provider}: некорректная сумма '{paid_rub_raw}' для {order_id}")
+            return False
+        if paid_cents + 1 < expected_cents:
+            logger.error(
+                f"Webhook {provider}: недоплата по {order_id}: "
+                f"ожидалось {expected_cents} коп, получено {paid_cents} коп"
+            )
+            return False
+
+    return True
+
+
 async def handle_cryptobot_webhook(request: web.Request) -> web.Response:
     """
     POST /webhook/cryptobot — вебхук Crypto Pay API.
@@ -364,11 +487,17 @@ async def handle_cryptobot_webhook(request: web.Request) -> web.Response:
         return web.Response(status=400, text="bad json")
 
     if data.get('update_type') == 'invoice_paid':
-        payload = data.get('payload', {})
-        order_id = payload.get('payload', '')
-        invoice_id = str(payload.get('invoice_id') or payload.get('id') or order_id)
-        if order_id:
-            _spawn(_enqueue_or_fulfill(request, 'cryptobot', f"cb:{invoice_id}", order_id, data))
+        payload = data.get('payload', {}) if isinstance(data.get('payload'), dict) else {}
+        order_id = str(payload.get('payload') or '').strip()
+        raw_inv = payload.get('invoice_id') or payload.get('id')
+        invoice_id = str(raw_inv) if raw_inv is not None else ''
+        currency_type = str(payload.get('currency_type') or '').lower()
+        currency = payload.get('fiat') if currency_type == 'fiat' else (payload.get('fiat') or payload.get('asset'))
+        paid_amount = payload.get('amount')
+        if order_id and _validate_webhook_order(
+            'cryptobot', order_id, invoice_id or None, paid_amount, currency
+        ):
+            _spawn(_enqueue_or_fulfill(request, 'cryptobot', f"cb:{invoice_id or order_id}", order_id, data))
 
     return web.Response(text="ok")
 
@@ -396,10 +525,15 @@ async def handle_heleket_webhook(request: web.Request) -> web.Response:
         return web.Response(status=403, text="bad signature")
 
     status = str(data.get('status', '')).lower()
-    order_id = data.get('order_id', '')
-    event_id = str(data.get('uuid') or data.get('txid') or order_id)
+    order_id = str(data.get('order_id') or '').strip()
+    raw_uuid = data.get('uuid')
+    invoice_uuid = str(raw_uuid) if raw_uuid is not None else ''
+    event_id = str(raw_uuid or data.get('txid') or order_id)
     if status in ('paid', 'paid_over') and order_id:
-        _spawn(_enqueue_or_fulfill(request, 'heleket', f"hk:{event_id}", order_id, data))
+        paid_amount = data.get('amount')
+        currency = data.get('currency')
+        if _validate_webhook_order('heleket', order_id, invoice_uuid or None, paid_amount, currency):
+            _spawn(_enqueue_or_fulfill(request, 'heleket', f"hk:{event_id}", order_id, data))
 
     return web.Response(text="ok")
 
@@ -415,7 +549,7 @@ async def handle_healthz(request: web.Request) -> web.Response:
 
 def create_app(bot) -> web.Application:
     """Создаёт aiohttp-приложение с маршрутами."""
-    app = web.Application()
+    app = web.Application(client_max_size=256 * 1024)
     app[BOT_APP_KEY] = bot
     app.router.add_get('/healthz', handle_healthz)
     app.router.add_get('/sub/{token}', handle_sub_page)

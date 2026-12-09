@@ -137,10 +137,15 @@ async def topup_pay_handler(callback: CallbackQuery):
     """Создаёт инвойс на пополнение."""
     from database.requests import (
         get_user_internal_id, create_pending_topup_order, save_provider_invoice_id,
+        is_maintenance_mode, cancel_pending_order,
     )
     from bot.services.billing import create_cryptobot_invoice, create_heleket_payment
     from bot.keyboards.admin import home_only_kb
     from aiogram.types import BufferedInputFile
+
+    if is_maintenance_mode():
+        await callback.answer('🚧 Технические работы. Пополнение временно приостановлено.', show_alert=True)
+        return
 
     parts = callback.data.split(':')
     method = parts[1]
@@ -188,6 +193,7 @@ async def topup_pay_handler(callback: CallbackQuery):
             force_new=True,
         )
     except (ValueError, RuntimeError) as e:
+        cancel_pending_order(order_id)
         logger.error(f'Ошибка создания инвойса пополнения ({method}): {e}')
         await safe_edit_or_send(
             callback.message,
@@ -201,8 +207,8 @@ async def topup_pay_handler(callback: CallbackQuery):
 async def topup_check_handler(callback: CallbackQuery):
     """Проверяет статус инвойса пополнения и зачисляет баланс."""
     from database.requests import (
-        find_order_by_order_id, is_order_already_paid,
-        get_user_internal_id, get_user_balance,
+        find_order_by_order_id, is_order_fulfilled,
+        get_user_internal_id, get_user_balance, mark_user_notified, cancel_pending_order,
     )
     from bot.services.billing import (
         check_cryptobot_invoice_status, check_heleket_payment_status,
@@ -213,23 +219,22 @@ async def topup_check_handler(callback: CallbackQuery):
     parts = callback.data.split(':')
     method = parts[1]
     order_id = parts[2]
+    current_uid = get_user_internal_id(callback.from_user.id)
+    order = find_order_by_order_id(order_id)
+    if not order or not current_uid or order.get('user_id') != current_uid:
+        await callback.answer('❌ Ордер не найден', show_alert=True)
+        return
 
     def _balance_text(prefix: str) -> str:
-        user_id = get_user_internal_id(callback.from_user.id)
-        balance = get_user_balance(user_id) if user_id else 0
+        balance = get_user_balance(current_uid) if current_uid else 0
         return f"{prefix}\n\n💎 Текущий баланс: <b>{_fmt_rub(balance)}</b>"
 
-    if is_order_already_paid(order_id):
+    if is_order_fulfilled(order_id):
         await safe_edit_or_send(
             callback.message, _balance_text('✅ Этот платёж уже был обработан.'),
             reply_markup=home_only_kb(), force_new=True,
         )
         await callback.answer()
-        return
-
-    order = find_order_by_order_id(order_id)
-    if not order:
-        await callback.answer('❌ Ордер не найден', show_alert=True)
         return
 
     invoice_id = order.get('provider_invoice_id')
@@ -263,7 +268,7 @@ async def topup_check_handler(callback: CallbackQuery):
             reply_markup=home_only_kb(), force_new=True,
         )
         # Алерт админам о платеже
-        if ok:
+        if ok and mark_user_notified(order_id):
             try:
                 from bot.services.alerts import send_payment_alert
                 fresh = find_order_by_order_id(order_id)
@@ -272,6 +277,7 @@ async def topup_check_handler(callback: CallbackQuery):
             except Exception:
                 pass
     elif status == 'canceled':
+        cancel_pending_order(order_id)
         await safe_edit_or_send(
             callback.message,
             '❌ <b>Инвойс истёк</b>\n\nСоздайте пополнение заново.',

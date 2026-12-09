@@ -26,6 +26,37 @@ from .base import BaseVPNClient, VPNAPIError
 # клиенты в дополнительных inbound получают email вида "<base>__in<inbound_id>".
 EMAIL_INBOUND_SUFFIX = "__in"
 
+# Служебные/системные протоколы inbound, в которые НЕЛЬЗЯ добавлять VPN-клиентов
+# (например, локальный SOCKS/HTTP прокси панели 'tg-bot-socks' с протоколом 'mixed').
+NON_CLIENT_PROTOCOLS = frozenset({
+    "mixed",
+    "socks",
+    "http",
+    "dokodemo-door",
+    "tun",
+    "tproxy",
+})
+
+
+def filter_client_inbounds(inbounds: Optional[List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
+    """
+    Оставляет только включённые клиентские VPN-inbound'ы, отсеивая выключенные
+    и технические прокси-inbound'ы (mixed/socks/http/dokodemo-door/tun/tproxy).
+    """
+    if not inbounds:
+        return []
+    result: List[Dict[str, Any]] = []
+    for inb in inbounds:
+        if not isinstance(inb, dict):
+            continue
+        if not inb.get("enable", True):
+            continue
+        proto = str(inb.get("protocol") or "").strip().lower()
+        if proto in NON_CLIENT_PROTOCOLS:
+            continue
+        result.append(inb)
+    return result
+
 
 def email_matches(candidate: str, email: str) -> bool:
     """Клиент панели принадлежит ключу с email (сам email или его inbound-вариант)."""
@@ -109,7 +140,17 @@ class XUIClient(BaseVPNClient):
         # None = ещё не определялся (нужен probe /csrf-token).
         self.panel_mode: Optional[str] = None
         self.csrf_token: Optional[str] = None
-        self.api_token: Optional[str] = server.get('api_token') or None
+        raw_extra = server.get('extra_config')
+        extra_token = None
+        if raw_extra:
+            try:
+                parsed_extra = json.loads(raw_extra) if isinstance(raw_extra, str) else raw_extra
+                if isinstance(parsed_extra, dict) and parsed_extra.get('api_token'):
+                    extra_token = str(parsed_extra['api_token']).strip()
+            except (json.JSONDecodeError, TypeError):
+                pass
+        self.api_token: Optional[str] = server.get('api_token') or extra_token or None
+        self._auth_lock = asyncio.Lock()
 
         # Кеш настроек панели (subPort/subPath/subDomain/...) из /panel/setting/all.
         # Используется build_subscription_url() — за сессию запрашивается один раз.
@@ -249,36 +290,38 @@ class XUIClient(BaseVPNClient):
             logger.debug("Невозможно вытянуть api_token: csrf_token не установлен")
             return None
         session = await self._ensure_session()
-        url = f"{self.base_url}/panel/setting/getApiToken"
         headers = {
             "Accept": "application/json",
             "X-Requested-With": "XMLHttpRequest",
         }
-        try:
-            async with session.get(url, headers=headers) as resp:
-                if resp.status != 200:
-                    logger.debug(f"GET /panel/setting/getApiToken вернул {resp.status}")
-                    return None
-                try:
-                    data = await resp.json(content_type=None)
-                except json.JSONDecodeError:
-                    return None
-                if not isinstance(data, dict) or not data.get('success'):
-                    return None
-                token = data.get('obj')
-                if not isinstance(token, str) or not token:
-                    return None
-                # Сохраняем в БД
-                if self.server_id is not None:
+        if self.csrf_token:
+            headers["X-CSRF-Token"] = self.csrf_token
+        for ep in ("/panel/setting/getApiToken", "/panel/api/setting/getApiToken"):
+            url = f"{self.base_url}{ep}"
+            try:
+                async with session.get(url, headers=headers) as resp:
+                    if resp.status != 200:
+                        logger.debug(f"GET {ep} вернул {resp.status}")
+                        continue
                     try:
-                        from database.db_servers import update_server_api_token
-                        update_server_api_token(self.server_id, token)
-                    except Exception as e:
-                        logger.warning(f"Не удалось сохранить api_token в БД: {e}")
-                return token
-        except aiohttp.ClientError as e:
-            logger.debug(f"Ошибка при вытягивании api_token: {e}")
-            return None
+                        data = await resp.json(content_type=None)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(data, dict) or not data.get('success'):
+                        continue
+                    token = data.get('obj')
+                    if not isinstance(token, str) or not token:
+                        continue
+                    if self.server_id is not None:
+                        try:
+                            from database.db_servers import update_server_api_token
+                            update_server_api_token(self.server_id, token)
+                        except Exception as e:
+                            logger.warning(f"Не удалось сохранить api_token в БД: {e}")
+                    return token
+            except aiohttp.ClientError as e:
+                logger.debug(f"Ошибка при вытягивании api_token ({ep}): {e}")
+        return None
 
     async def _try_bearer_validate(self) -> bool:
         """
@@ -462,6 +505,13 @@ class XUIClient(BaseVPNClient):
         raise VPNAPIError("Превышено количество попыток")
 
     async def login(self) -> bool:
+        """Потокобезопасная авторизация в панели 3X-UI / LucX (с защитой от параллельных пересозданий сессии)."""
+        async with self._auth_lock:
+            if self.is_authenticated and self.session and not self.session.closed:
+                return True
+            return await self._login_unlocked()
+
+    async def _login_unlocked(self) -> bool:
         """
         Авторизация в панели 3X-UI с авто-определением версии (v2.x vs v3.0+).
 
@@ -472,12 +522,6 @@ class XUIClient(BaseVPNClient):
         3. На v3.0+: логинимся с заголовком X-CSRF-Token, затем тянем api_token
            через GET /panel/setting/getApiToken и переходим в режим 'bearer'.
         4. На v2.x: обычный POST /login без CSRF.
-
-        Returns:
-            True при успешной авторизации
-
-        Raises:
-            VPNAPIError: При ошибке авторизации
         """
         logger.info(f"Авторизация на {self.server['name']}...")
 
@@ -628,13 +672,42 @@ class XUIClient(BaseVPNClient):
         client = dict(obj["client"])
         if mutate(client) is False:
             return 0
-        # В записи клиента 3.x 'id' — числовой PK, а UUID протокола лежит в 'uuid';
+        # В записи клиента 3.x / LucX 'id' — числовой PK, а UUID протокола лежит в 'uuid';
         # update ждёт UUID в 'id', иначе панель перевыпустит секреты и конфиг клиента сломается.
-        # Пустые поля GET отдаёт строками ("allowedIPs": ""), а update ждёт массивы — не шлём их.
+        # На серверах с AmneziaWG GET отдаёт 'allowedIPs' строкой ('10.8.1.7/32'),
+        # тогда как Go-структура POST /panel/api/clients/update ждёт []string!
         client.pop("id", None)
+        client.pop("createdAt", None)
+        client.pop("updatedAt", None)
         record_uuid = client.pop("uuid", None)
         if record_uuid:
             client["id"] = record_uuid
+
+        for list_field in ("allowedIPs", "forwardedPorts"):
+            raw_val = client.get(list_field)
+            if isinstance(raw_val, str):
+                s = raw_val.strip()
+                if not s:
+                    client.pop(list_field, None)
+                elif s.startswith("["):
+                    try:
+                        parsed = json.loads(s)
+                        if isinstance(parsed, list):
+                            client[list_field] = parsed
+                        else:
+                            client.pop(list_field, None)
+                    except json.JSONDecodeError:
+                        client[list_field] = [x.strip() for x in s.split(",") if x.strip()]
+                else:
+                    items = [x.strip() for x in s.split(",") if x.strip()]
+                    if list_field == "forwardedPorts":
+                        try:
+                            client[list_field] = [int(x) for x in items]
+                        except ValueError:
+                            client[list_field] = items
+                    else:
+                        client[list_field] = items
+
         client = {k: v for k, v in client.items() if v not in ("", None)}
         await self._request("POST", f"/panel/api/clients/update/{quote(email, safe='')}", data=client)
         return 1
@@ -1011,17 +1084,17 @@ class XUIClient(BaseVPNClient):
                 )
             except Exception as e:
                 logger.warning(f"LucX attach для {email}: {e}")
-            # Обновляем лимиты/срок через inbound updateClient (если клиент уже в settings)
+            # Обновляем лимиты/срок/enable через update_client_full
             try:
                 cid = client_obj.get('uuid') or client_obj.get('id') or ''
-                if cid:
-                    await self.update_client_full(
-                        inbound_id=inbound_ids[0],
-                        client_uuid=str(cid),
-                        email=email,
-                        expiry_time_ms=expiry_time_ms,
-                        total_gb_bytes=total_gb_bytes,
-                    )
+                await self.update_client_full(
+                    inbound_id=inbound_ids[0],
+                    client_uuid=str(cid),
+                    email=email,
+                    expiry_time_ms=expiry_time_ms,
+                    total_gb_bytes=total_gb_bytes,
+                    enable=enable,
+                )
             except Exception as e:
                 logger.debug(f"LucX update после attach для {email}: {e}")
         else:

@@ -4,7 +4,7 @@ import secrets
 import string
 import datetime
 from typing import Optional, List, Dict, Any, Tuple
-from .connection import get_db
+from .connection import get_db, get_connection
 
 logger = logging.getLogger(__name__)
 BASE62_ALPHABET = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz'
@@ -14,6 +14,8 @@ from .db_settings import get_setting, set_setting
 
 
 __all__ = [
+    'TariffNotPurchasableError',
+    'RUB_AMOUNT_PAYMENT_TYPES',
     'save_yookassa_payment_id',
     'find_order_by_yookassa_id',
     'save_wata_link_id',
@@ -31,12 +33,18 @@ __all__ = [
     'create_pending_order_from_tariff',
     'charged_amounts_from_tariff',
     'create_paid_order_external',
+    'create_paid_auto_renew_order',
     'find_order_by_order_id',
     'complete_order',
+    'cancel_pending_order',
+    'release_user_pending_holds',
+    'cleanup_stale_pending_orders',
+    'get_pending_orders_for_polling',
     'update_order_tariff',
     'update_payment_type',
     'update_payment_key_id',
     'is_order_already_paid',
+    'is_order_fulfilled',
     'mark_order_fulfilled',
     'claim_order_fulfillment',
     'release_order_fulfillment',
@@ -48,7 +56,6 @@ __all__ = [
     'save_provider_invoice_id',
     'find_order_by_provider_invoice_id',
     'create_pending_topup_order',
-    'get_key_payments_history',
     'get_referral_levels',
     'get_active_referral_levels',
     'update_referral_level',
@@ -244,40 +251,31 @@ def find_latest_pending_cardlink_order_for_user(user_id: int) -> Optional[Dict[s
 
 def get_user_payments_stats(user_id: int) -> Dict[str, Any]:
     """
-    Получает статистику оплат пользователя.
-    
-    Args:
-        user_id: Внутренний ID пользователя
-    
-    Returns:
-        Словарь со статистикой:
-        - total_payments: количество платежей
-        - total_amount_cents: общая сумма в центах
-        - total_amount_stars: общая сумма в звёздах
-        - last_payment_at: дата последней оплаты
-        - tariffs: список уникальных тарифов
+    Получает статистику оплат пользователя по всем поддерживаемым провайдерам.
+    Для рублёвых методов считается фактически уплаченная внешняя сумма (в рублях).
     """
     with get_db() as conn:
-        # Общая статистика
         cursor = conn.execute("""
             SELECT 
                 COUNT(*) as total_payments,
-                COALESCE(SUM(CASE WHEN payment_type = 'crypto' THEN amount_cents ELSE 0 END), 0) as total_amount_cents,
-                COALESCE(SUM(CASE WHEN payment_type = 'stars' THEN amount_stars ELSE 0 END), 0) as total_amount_stars,
-                COALESCE(SUM(CASE WHEN payment_type = 'cards' THEN t.price_rub ELSE 0 END), 0) as total_amount_rub,
-                MAX(paid_at) as last_payment_at
+                COALESCE(SUM(CASE WHEN p.payment_type = 'crypto' THEN p.amount_cents ELSE 0 END), 0) as total_amount_cents,
+                COALESCE(SUM(CASE WHEN p.payment_type = 'stars' THEN p.amount_stars ELSE 0 END), 0) as total_amount_stars,
+                COALESCE(SUM(CASE
+                    WHEN p.payment_type IN ('cards', 'yookassa_qr', 'wata', 'platega', 'cardlink', 'cryptobot', 'heleket')
+                    THEN COALESCE(p.amount_cents, 0)
+                    ELSE 0
+                END), 0) / 100.0 as total_amount_rub,
+                MAX(p.paid_at) as last_payment_at
             FROM payments p
-            LEFT JOIN tariffs t ON p.tariff_id = t.id
-            WHERE p.user_id = ? AND p.status = 'paid'
+            WHERE p.user_id = ? AND p.status = 'paid' AND COALESCE(p.payment_type, '') != 'trial'
         """, (user_id,))
         stats = dict(cursor.fetchone())
         
-        # Уникальные тарифы
         cursor = conn.execute("""
             SELECT DISTINCT t.name 
             FROM payments p
             JOIN tariffs t ON p.tariff_id = t.id
-            WHERE p.user_id = ?
+            WHERE p.user_id = ? AND p.status = 'paid'
         """, (user_id,))
         stats['tariffs'] = [row['name'] for row in cursor.fetchall()]
         
@@ -285,126 +283,46 @@ def get_user_payments_stats(user_id: int) -> Dict[str, Any]:
 
 def get_daily_payments_stats() -> Dict[str, Any]:
     """
-    Получает статистику платежей за последние 24 часа.
-    
-    Returns:
-        Словарь со статистикой:
-        - paid_count: количество успешных платежей
-        - paid_cents: сумма успешных в центах
-        - paid_stars: сумма успешных в звёздах
-        - pending_count: количество ожидающих (неоплаченных)
+    Получает точную статистику платежей за последние 24 часа по всем провайдерам.
+    Внешняя выручка в рублях считается по фактическому amount_cents (без двойного учёта balance).
     """
     with get_db() as conn:
-        # 1. Считаем USDT (crypto)
-        cursor = conn.execute("""
-            SELECT 
-                COUNT(*) as count,
-                COALESCE(SUM(amount_cents), 0) as total_cents
+        row = conn.execute("""
+            SELECT
+                COUNT(CASE WHEN payment_type != 'trial' AND payment_type != 'balance' THEN 1 END) as paid_count,
+                COALESCE(SUM(CASE WHEN payment_type = 'crypto' THEN amount_cents ELSE 0 END), 0) as paid_cents,
+                COALESCE(SUM(CASE WHEN payment_type = 'stars' THEN amount_stars ELSE 0 END), 0) as paid_stars,
+                COALESCE(SUM(CASE
+                    WHEN payment_type IN ('cards', 'yookassa_qr', 'wata', 'platega', 'cardlink', 'cryptobot', 'heleket')
+                    THEN COALESCE(amount_cents, 0)
+                    ELSE 0
+                END), 0) / 100.0 as paid_rub
             FROM payments
-            WHERE status = 'paid' 
-            AND payment_type = 'crypto'
-            AND paid_at >= datetime('now', '-1 day')
-        """)
-        crypto_row = cursor.fetchone()
-        
-        # 2. Считаем Stars
-        cursor = conn.execute("""
-            SELECT 
-                COUNT(*) as count,
-                COALESCE(SUM(amount_stars), 0) as total_stars
+            WHERE status = 'paid'
+              AND paid_at >= datetime('now', '-1 day')
+        """).fetchone()
+
+        pending_row = conn.execute("""
+            SELECT COUNT(*) as cnt
             FROM payments
-            WHERE status = 'paid' 
-            AND payment_type = 'stars'
-            AND paid_at >= datetime('now', '-1 day')
-        """)
-        stars_row = cursor.fetchone()
-        
-        # 3. Считаем Карты (Cards - Рубли)
-        cursor = conn.execute("""
-            SELECT 
-                COUNT(*) as count,
-                COALESCE(SUM(t.price_rub), 0) as total_rub
-            FROM payments p
-            LEFT JOIN tariffs t ON p.tariff_id = t.id
-            WHERE p.status = 'paid' 
-            AND p.payment_type = 'cards'
-            AND p.paid_at >= datetime('now', '-1 day')
-        """)
-        cards_row = cursor.fetchone()
-        
-        # 4. Считаем QR-оплату (ЮКасса QR/СБП - Рубли)
-        cursor = conn.execute("""
-            SELECT
-                COUNT(*) as count,
-                COALESCE(SUM(t.price_rub), 0) as total_rub
-            FROM payments p
-            LEFT JOIN tariffs t ON p.tariff_id = t.id
-            WHERE p.status = 'paid'
-            AND p.payment_type = 'yookassa_qr'
-            AND p.paid_at >= datetime('now', '-1 day')
-        """)
-        qr_row = cursor.fetchone()
+            WHERE status = 'pending'
+              AND COALESCE(created_at, CURRENT_TIMESTAMP) >= datetime('now', '-1 day')
+              AND (
+                  yookassa_payment_id IS NOT NULL
+                  OR wata_link_id IS NOT NULL
+                  OR platega_transaction_id IS NOT NULL
+                  OR cardlink_bill_id IS NOT NULL
+                  OR (provider_invoice_id IS NOT NULL AND provider_invoice_id != '')
+                  OR payment_type IN ('crypto', 'stars', 'cards')
+              )
+        """).fetchone()
 
-        # 5. Считаем WATA (Карта/СБП - Рубли)
-        cursor = conn.execute("""
-            SELECT
-                COUNT(*) as count,
-                COALESCE(SUM(t.price_rub), 0) as total_rub
-            FROM payments p
-            LEFT JOIN tariffs t ON p.tariff_id = t.id
-            WHERE p.status = 'paid'
-            AND p.payment_type = 'wata'
-            AND p.paid_at >= datetime('now', '-1 day')
-        """)
-        wata_row = cursor.fetchone()
-
-        # 6. Считаем Platega (СБП - Рубли)
-        cursor = conn.execute("""
-            SELECT
-                COUNT(*) as count,
-                COALESCE(SUM(t.price_rub), 0) as total_rub
-            FROM payments p
-            LEFT JOIN tariffs t ON p.tariff_id = t.id
-            WHERE p.status = 'paid'
-            AND p.payment_type = 'platega'
-            AND p.paid_at >= datetime('now', '-1 day')
-        """)
-        platega_row = cursor.fetchone()
-
-        # 7. Считаем Cardlink (Карта/СБП - Рубли)
-        cursor = conn.execute("""
-            SELECT
-                COUNT(*) as count,
-                COALESCE(SUM(t.price_rub), 0) as total_rub
-            FROM payments p
-            LEFT JOIN tariffs t ON p.tariff_id = t.id
-            WHERE p.status = 'paid'
-            AND p.payment_type = 'cardlink'
-            AND p.paid_at >= datetime('now', '-1 day')
-        """)
-        cardlink_row = cursor.fetchone()
-
-        paid_count = (crypto_row['count'] if crypto_row else 0) + \
-                     (stars_row['count'] if stars_row else 0) + \
-                     (cards_row['count'] if cards_row else 0) + \
-                     (qr_row['count'] if qr_row else 0) + \
-                     (wata_row['count'] if wata_row else 0) + \
-                     (platega_row['count'] if platega_row else 0) + \
-                     (cardlink_row['count'] if cardlink_row else 0)
-        total_cents = crypto_row['total_cents'] if crypto_row else 0
-        total_stars = stars_row['total_stars'] if stars_row else 0
-        total_rub = (cards_row['total_rub'] if cards_row else 0) + \
-                    (qr_row['total_rub'] if qr_row else 0) + \
-                    (wata_row['total_rub'] if wata_row else 0) + \
-                    (platega_row['total_rub'] if platega_row else 0) + \
-                    (cardlink_row['total_rub'] if cardlink_row else 0)
-        
         return {
-            'paid_count': paid_count,
-            'paid_cents': total_cents,
-            'paid_stars': total_stars,
-            'paid_rub': total_rub,
-            'pending_count': 0 
+            'paid_count': int(row['paid_count'] or 0) if row else 0,
+            'paid_cents': int(row['paid_cents'] or 0) if row else 0,
+            'paid_stars': int(row['paid_stars'] or 0) if row else 0,
+            'paid_rub': round(float(row['paid_rub'] or 0), 2) if row else 0,
+            'pending_count': int(pending_row['cnt'] or 0) if pending_row else 0,
         }
 
 def _int_to_base62(num: int) -> str:
@@ -487,6 +405,165 @@ def _check_tariff_purchasable(tariff: Dict[str, Any], payment_type: Optional[str
             )
 
 
+def _release_user_pending_holds_in_tx(
+    conn: sqlite3.Connection,
+    user_id: int,
+    exclude_order_id: Optional[str] = None,
+) -> int:
+    """
+    Внутри активной транзакции отменяет предыдущие неоплаченные pending-ордера
+    пользователя (кроме topup и exclude_order_id), по которым удерживался баланс
+    или скидка, возвращая резервы пользователю.
+    """
+    params: list = [user_id]
+    excl_sql = ""
+    if exclude_order_id:
+        excl_sql = " AND order_id != ?"
+        params.append(exclude_order_id)
+
+    rows = conn.execute(
+        f"""
+        SELECT id, order_id, COALESCE(balance_reserved, 0) AS balance_reserved,
+               COALESCE(discount_reserved, 0) AS discount_reserved
+        FROM payments
+        WHERE user_id = ?
+          AND status = 'pending'
+          AND (purpose IS NULL OR purpose != 'topup')
+          AND (COALESCE(balance_reserved, 0) > 0 OR COALESCE(discount_reserved, 0) > 0)
+          {excl_sql}
+        """,
+        params,
+    ).fetchall()
+
+    released = 0
+    for r in rows:
+        bal_res = int(r['balance_reserved'] or 0)
+        disc_res = int(r['discount_reserved'] or 0)
+        cur = conn.execute(
+            """
+            UPDATE payments
+            SET status = 'canceled',
+                balance_to_deduct = 0,
+                balance_reserved = 0,
+                discount_reserved = 0
+            WHERE id = ? AND status = 'pending'
+            """,
+            (r['id'],),
+        )
+        if cur.rowcount > 0:
+            if bal_res > 0:
+                conn.execute(
+                    "UPDATE users SET personal_balance = COALESCE(personal_balance, 0) + ? WHERE id = ?",
+                    (bal_res, user_id),
+                )
+            if disc_res > 0:
+                conn.execute(
+                    "UPDATE users SET next_discount_percent = MAX(COALESCE(next_discount_percent, 0), ?) WHERE id = ?",
+                    (disc_res, user_id),
+                )
+            released += 1
+            logger.info(
+                f"Освобождён резерв pending-ордера {r['order_id']} (user={user_id}, "
+                f"bal={bal_res}, disc={disc_res}%)"
+            )
+    return released
+
+
+def release_user_pending_holds(user_id: int) -> int:
+    """Отменяет незавершённые pending-покупки пользователя с возвратом резервов баланса и скидки."""
+    conn = get_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        released = _release_user_pending_holds_in_tx(conn, user_id)
+        conn.commit()
+        return released
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def cancel_pending_order(order_id: str) -> bool:
+    """Атомарно отменяет pending-ордер и возвращает удержанные баланс/скидку пользователю."""
+    conn = get_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            """
+            SELECT id, user_id, status,
+                   COALESCE(balance_reserved, 0) AS balance_reserved,
+                   COALESCE(discount_reserved, 0) AS discount_reserved
+            FROM payments
+            WHERE order_id = ?
+            """,
+            (order_id,),
+        ).fetchone()
+        if not row or row['status'] != 'pending':
+            conn.rollback()
+            return False
+        cur = conn.execute(
+            """
+            UPDATE payments
+            SET status = 'canceled',
+                balance_to_deduct = 0,
+                balance_reserved = 0,
+                discount_reserved = 0
+            WHERE id = ? AND status = 'pending'
+            """,
+            (row['id'],),
+        )
+        if cur.rowcount == 0:
+            conn.rollback()
+            return False
+        bal_res = int(row['balance_reserved'] or 0)
+        disc_res = int(row['discount_reserved'] or 0)
+        if bal_res > 0:
+            conn.execute(
+                "UPDATE users SET personal_balance = COALESCE(personal_balance, 0) + ? WHERE id = ?",
+                (bal_res, row['user_id']),
+            )
+        if disc_res > 0:
+            conn.execute(
+                "UPDATE users SET next_discount_percent = MAX(COALESCE(next_discount_percent, 0), ?) WHERE id = ?",
+                (disc_res, row['user_id']),
+            )
+        conn.commit()
+        logger.info(f"Pending order {order_id} отменён (bal_refund={bal_res}, disc_refund={disc_res}%)")
+        return True
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def _reserve_balance_in_tx(
+    conn: sqlite3.Connection,
+    user_id: int,
+    requested_bal: int,
+    amount_cents: int,
+    payment_type: Optional[str],
+) -> int:
+    """Атомарно резервирует доступный баланс пользователя под RUB-доплату."""
+    req = int(requested_bal or 0)
+    if req <= 0 or payment_type not in RUB_AMOUNT_PAYMENT_TYPES:
+        return 0
+    urow = conn.execute(
+        "SELECT COALESCE(personal_balance, 0) AS bal FROM users WHERE id = ?",
+        (user_id,),
+    ).fetchone()
+    avail = max(0, int(urow['bal'] or 0)) if urow else 0
+    actual = min(avail, req, max(0, int(amount_cents)))
+    if actual <= 0:
+        return 0
+    cur = conn.execute(
+        "UPDATE users SET personal_balance = personal_balance - ? WHERE id = ? AND personal_balance >= ?",
+        (actual, user_id, actual),
+    )
+    return actual if cur.rowcount > 0 else 0
+
+
 def create_pending_order_from_tariff(
     user_id: int,
     tariff: Dict[str, Any],
@@ -495,41 +572,52 @@ def create_pending_order_from_tariff(
     balance_to_deduct: int = 0,
 ) -> tuple[int, str]:
     """
-    Создаёт pending order с суммами из переданного тарифа (уже со скидкой).
-
-    Handlers должны передавать результат get_discounted_tariff, а не сырой тариф из БД.
+    Создаёт pending order с суммами из уже рассчитанного тарифа (в т.ч. со скидкой).
+    Атомарно освобождает старые резервы пользователя и удерживает новый резерв баланса/скидки.
     """
     _check_tariff_purchasable(tariff, payment_type, vpn_key_id)
     tariff_id = tariff.get('id')
 
-    with get_db() as conn:
-        priced = _apply_order_discount(conn, user_id, tariff)
+    conn = get_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        _release_user_pending_holds_in_tx(conn, user_id)
+        priced, disc_reserved = _apply_order_discount(conn, user_id, tariff)
         amount_cents, amount_stars, period_days = charged_amounts_from_tariff(priced, payment_type)
-        # Partial balance: в amount_cents пишем оставшуюся к оплате сумму (если доплата).
-        remaining_cents = amount_cents
-        if balance_to_deduct and payment_type in RUB_AMOUNT_PAYMENT_TYPES:
-            remaining_cents = max(0, amount_cents - int(balance_to_deduct))
+        actual_bal = _reserve_balance_in_tx(
+            conn, user_id, int(balance_to_deduct or 0), amount_cents, payment_type
+        )
+        remaining_cents = max(0, amount_cents - actual_bal) if actual_bal else amount_cents
         cursor = conn.execute("""
             INSERT INTO payments
             (user_id, tariff_id, order_id, payment_type, vpn_key_id,
-             amount_cents, amount_stars, period_days, status, paid_at, balance_to_deduct)
-            VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, 'pending', NULL, ?)
+             amount_cents, amount_stars, period_days, status, paid_at,
+             balance_to_deduct, balance_reserved, discount_reserved, created_at)
+            VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, 'pending', NULL, ?, ?, ?, CURRENT_TIMESTAMP)
         """, (
             user_id, tariff_id, payment_type, vpn_key_id,
-            remaining_cents if balance_to_deduct else amount_cents,
+            remaining_cents,
             amount_stars,
             period_days,
-            int(balance_to_deduct or 0),
+            actual_bal,
+            actual_bal,
+            disc_reserved,
         ))
         payment_id = cursor.lastrowid
         order_id = "00" + _int_to_base62(payment_id)
         conn.execute("UPDATE payments SET order_id = ? WHERE id = ?", (order_id, payment_id))
+        conn.commit()
         logger.info(
             f"Создан pending order: {order_id} (id={payment_id}, user={user_id}, "
-            f"type={payment_type}, amount_cents={remaining_cents if balance_to_deduct else amount_cents}, "
-            f"balance_to_deduct={balance_to_deduct})"
+            f"type={payment_type}, amount_cents={remaining_cents}, "
+            f"balance_reserved={actual_bal}, discount_reserved={disc_reserved}%)"
         )
         return payment_id, order_id
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def create_pending_order(
@@ -557,9 +645,9 @@ def create_pending_order(
         cursor = conn.execute("""
             INSERT INTO payments
             (user_id, tariff_id, order_id, payment_type, vpn_key_id,
-             amount_cents, amount_stars, period_days, status, paid_at, balance_to_deduct)
-            VALUES (?, ?, 'pending', ?, ?, 0, 0, NULL, 'pending', NULL, ?)
-        """, (user_id, tariff_id, payment_type, vpn_key_id, int(balance_to_deduct or 0)))
+             amount_cents, amount_stars, period_days, status, paid_at, balance_to_deduct, created_at)
+            VALUES (?, ?, 'pending', ?, ?, 0, 0, NULL, 'pending', NULL, 0, CURRENT_TIMESTAMP)
+        """, (user_id, tariff_id, payment_type, vpn_key_id))
         payment_id = cursor.lastrowid
         order_id = "00" + _int_to_base62(payment_id)
         conn.execute("UPDATE payments SET order_id = ? WHERE id = ?", (order_id, payment_id))
@@ -650,32 +738,46 @@ def complete_order(order_id: str) -> bool:
             logger.info(f"Order {order_id} завершён (paid)")
         return success
 
-def _apply_order_discount(conn, user_id: int, tariff: Dict[str, Any]) -> Dict[str, Any]:
+def _apply_order_discount(
+    conn: sqlite3.Connection,
+    user_id: int,
+    tariff: Dict[str, Any],
+    existing_discount_reserved: int = 0,
+) -> Tuple[Dict[str, Any], int]:
     """
     Скидка процентного промокода уходит в один ордер в этой же транзакции.
-    Если её уже забрали — ордер считается по цене тарифа в БД.
+    Если она уже зарезервирована этим же ордером или успешно забрана у пользователя —
+    сохраняется в discount_reserved. Иначе ордер считается по полной цене тарифа в БД.
     """
-    if int(tariff.get('discount_percent') or 0) <= 0:
-        return tariff
+    pct = int(tariff.get('discount_percent') or 0)
+    if pct <= 0:
+        if existing_discount_reserved > 0:
+            conn.execute(
+                "UPDATE users SET next_discount_percent = MAX(COALESCE(next_discount_percent, 0), ?) WHERE id = ?",
+                (existing_discount_reserved, user_id),
+            )
+        return tariff, 0
+    if existing_discount_reserved > 0:
+        return tariff, existing_discount_reserved
     from database.db_promos import claim_user_discount
     if claim_user_discount(conn, user_id):
-        return tariff
+        return tariff, pct
     row = conn.execute(
         "SELECT duration_days, price_cents, price_stars, price_rub, traffic_limit_gb FROM tariffs WHERE id = ?",
         (tariff.get('id'),),
     ).fetchone()
     if not row:
-        return tariff
+        return tariff, 0
     full = dict(tariff)
     full.update(dict(row))
     full['discount_percent'] = 0
     logger.info(f"Скидка user {user_id} уже использована, ордер по полной цене тарифа {tariff.get('id')}")
-    return full
+    return full, 0
 
 
 def update_order_tariff(
     order_id: str,
-    tariff_id: int,
+    tariff_id: Optional[int],
     payment_type: Optional[str] = None,
     tariff: Optional[Dict[str, Any]] = None,
     balance_to_deduct: Optional[int] = None,
@@ -689,41 +791,68 @@ def update_order_tariff(
     выставлен счёт у внешнего провайдера; при telegram_id — только свой ордер.
     Возвращает False, если ордер менять нельзя — вызывающий создаёт новый.
     """
-    tariff = tariff or get_tariff_by_id(tariff_id)
+    tariff = tariff or (get_tariff_by_id(tariff_id) if tariff_id is not None else None)
     if not tariff:
         return False
 
-    with get_db() as conn:
+    conn = get_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
         row = conn.execute(
             """
-            SELECT p.user_id, p.payment_type, p.balance_to_deduct, p.status, p.purpose, p.vpn_key_id,
+            SELECT p.id, p.user_id, p.payment_type, p.balance_to_deduct,
+                   COALESCE(p.balance_reserved, 0) AS balance_reserved,
+                   COALESCE(p.discount_reserved, 0) AS discount_reserved,
+                   p.status, p.purpose, p.vpn_key_id,
                    p.yookassa_payment_id, p.wata_link_id, p.platega_transaction_id,
                    p.cardlink_bill_id, p.provider_invoice_id, u.telegram_id
             FROM payments p
             LEFT JOIN users u ON u.id = p.user_id
             WHERE p.order_id = ?
             """,
-            (order_id,)
+            (order_id,),
         ).fetchone()
         if not row:
+            conn.rollback()
             return False
         if row['status'] != 'pending' or (row['purpose'] or '') == 'topup':
             logger.warning(f"update_order_tariff: ордер {order_id} не pending-покупка, изменение отклонено")
+            conn.rollback()
             return False
         if telegram_id is not None and row['telegram_id'] != telegram_id:
             logger.warning(f"update_order_tariff: ордер {order_id} чужой (tg={telegram_id}), изменение отклонено")
+            conn.rollback()
             return False
         if any(row[c] for c in ('yookassa_payment_id', 'wata_link_id', 'platega_transaction_id',
                                 'cardlink_bill_id', 'provider_invoice_id')):
             logger.info(f"update_order_tariff: по ордеру {order_id} уже выставлен счёт, нужен новый ордер")
+            conn.rollback()
             return False
-        _check_tariff_purchasable(tariff, payment_type or row['payment_type'], row['vpn_key_id'])
-        tariff = _apply_order_discount(conn, row['user_id'], tariff)
+
         effective_type = payment_type or row['payment_type']
-        amount_cents, amount_stars, period_days = charged_amounts_from_tariff(tariff, effective_type)
-        bal = int(balance_to_deduct) if balance_to_deduct is not None else int(row['balance_to_deduct'] or 0)
-        if bal and effective_type in RUB_AMOUNT_PAYMENT_TYPES:
-            amount_cents = max(0, amount_cents - bal)
+        _check_tariff_purchasable(tariff, effective_type, row['vpn_key_id'])
+
+        user_id = row['user_id']
+        _release_user_pending_holds_in_tx(conn, user_id, exclude_order_id=order_id)
+
+        old_bal_res = int(row['balance_reserved'] or 0)
+        if old_bal_res > 0:
+            conn.execute(
+                "UPDATE users SET personal_balance = COALESCE(personal_balance, 0) + ? WHERE id = ?",
+                (old_bal_res, user_id),
+            )
+
+        priced, disc_reserved = _apply_order_discount(
+            conn, user_id, tariff, existing_discount_reserved=int(row['discount_reserved'] or 0)
+        )
+        amount_cents, amount_stars, period_days = charged_amounts_from_tariff(priced, effective_type)
+        requested_bal = (
+            int(balance_to_deduct)
+            if balance_to_deduct is not None
+            else int(row['balance_to_deduct'] or 0)
+        )
+        actual_bal = _reserve_balance_in_tx(conn, user_id, requested_bal, amount_cents, effective_type)
+        remaining_cents = max(0, amount_cents - actual_bal) if actual_bal else amount_cents
 
         cursor = conn.execute("""
             UPDATE payments
@@ -733,24 +862,36 @@ def update_order_tariff(
                 period_days = ?,
                 payment_type = COALESCE(?, payment_type),
                 balance_to_deduct = ?,
-                provider_invoice_id = COALESCE(NULLIF(provider_invoice_id, ''), 'reserved')
+                balance_reserved = ?,
+                discount_reserved = ?
             WHERE order_id = ? AND status = 'pending'
+              AND yookassa_payment_id IS NULL
+              AND wata_link_id IS NULL
+              AND platega_transaction_id IS NULL
+              AND cardlink_bill_id IS NULL
               AND (provider_invoice_id IS NULL OR provider_invoice_id = '')
         """, (
             tariff_id,
-            amount_cents,
+            remaining_cents,
             amount_stars,
             period_days,
             payment_type,
-            bal,
+            actual_bal,
+            actual_bal,
+            disc_reserved,
             order_id,
         ))
-        success = cursor.rowcount > 0
-        if not success:
+        if cursor.rowcount == 0:
             conn.rollback()
             return False
-        logger.info(f"Order {order_id} обновлен на тариф {tariff_id} (тип: {payment_type})")
+        conn.commit()
+        logger.info(f"Order {order_id} обновлен на тариф {tariff_id} (тип: {effective_type})")
         return True
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 def update_payment_type(order_id: str, payment_type: str) -> bool:
     """
@@ -834,8 +975,8 @@ def release_order_fulfillment(order_id: str) -> None:
 
 def get_unfulfilled_paid_orders(limit: int = 20) -> list:
     """
-    Paid-ордера без fulfilled_at (выдача оборвалась после complete_order).
-    Не трогает topup старше 7 дней без vpn_key — только свежие сбои.
+    Paid-ордера без fulfilled_at (выдача или зачисление topup оборвалось после complete_order).
+    Берёт только свежие сбои за последние 7 дней.
     """
     with get_db() as conn:
         cursor = conn.execute(
@@ -843,7 +984,6 @@ def get_unfulfilled_paid_orders(limit: int = 20) -> list:
             SELECT * FROM payments
             WHERE status = 'paid'
               AND fulfilled_at IS NULL
-              AND (purpose IS NULL OR purpose != 'topup')
               AND paid_at IS NOT NULL
               AND datetime(paid_at) > datetime('now', '-7 days')
             ORDER BY paid_at ASC
@@ -878,30 +1018,203 @@ def mark_user_notified(order_id: str) -> bool:
 
 def claim_balance_to_deduct(order_id: str) -> int:
     """
-    Атомарно забирает balance_to_deduct (ставит 0).
-    Возвращает сумму к списанию или 0, если уже забрали / нечего списывать.
+    Атомарно финализирует списание частичного баланса по ордеру.
+    - Если сумма уже была удержана в balance_reserved (> 0) при создании ордера,
+      помечает резерв финализированным (balance_reserved = -balance_reserved),
+      НЕ меняя balance_to_deduct (нужен для расчёта рефералки) и НЕ списывая повторно с users.
+    - Если это legacy-ордер без резерва (balance_reserved == 0, balance_to_deduct > 0),
+      атомарно списывает сумму с users.personal_balance и фиксирует balance_reserved = -deducted.
+    Возвращает фактически подтверждённую сумму списания с баланса при первом вызове и 0 при повторных.
     """
-    with get_db() as conn:
+    conn = get_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
         row = conn.execute(
-            "SELECT balance_to_deduct FROM payments WHERE order_id = ?",
+            """
+            SELECT id, user_id, status, COALESCE(purpose, '') AS purpose,
+                   COALESCE(balance_to_deduct, 0) AS balance_to_deduct,
+                   COALESCE(balance_reserved, 0) AS balance_reserved
+            FROM payments
+            WHERE order_id = ?
+            """,
             (order_id,),
         ).fetchone()
-        if not row:
+        if not row or row['purpose'] == 'topup' or row['status'] == 'canceled':
+            conn.rollback()
             return 0
+        reserved = int(row['balance_reserved'] or 0)
         bal = int(row['balance_to_deduct'] or 0)
-        if bal <= 0:
+        if reserved < 0:
+            conn.rollback()
             return 0
+        if reserved > 0:
+            cur = conn.execute(
+                "UPDATE payments SET balance_reserved = ? WHERE id = ? AND balance_reserved = ?",
+                (-reserved, row['id'], reserved),
+            )
+            if cur.rowcount > 0:
+                conn.commit()
+                return reserved
+            conn.rollback()
+            return 0
+        if bal > 0:
+            urow = conn.execute(
+                "SELECT COALESCE(personal_balance, 0) AS bal FROM users WHERE id = ?",
+                (row['user_id'],),
+            ).fetchone()
+            avail = max(0, int(urow['bal'] or 0)) if urow else 0
+            actual = min(avail, bal)
+            if actual > 0:
+                conn.execute(
+                    "UPDATE users SET personal_balance = personal_balance - ? WHERE id = ? AND personal_balance >= ?",
+                    (actual, row['user_id'], actual),
+                )
+            conn.execute(
+                "UPDATE payments SET balance_reserved = ?, balance_to_deduct = ? WHERE id = ? AND COALESCE(balance_reserved, 0) = 0",
+                (-max(actual, 1), actual, row['id']),
+            )
+            conn.commit()
+            return actual
+        conn.rollback()
+        return 0
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def create_paid_auto_renew_order(
+    user_id: int,
+    tariff_id: Optional[int],
+    vpn_key_id: int,
+    amount_cents: int,
+    period_days: int,
+) -> str:
+    """Записывает успешное автопродление с баланса в таблицу payments для аудита и истории."""
+    with get_db() as conn:
         cursor = conn.execute(
             """
-            UPDATE payments
-            SET balance_to_deduct = 0
-            WHERE order_id = ? AND balance_to_deduct = ?
+            INSERT INTO payments
+            (user_id, tariff_id, order_id, payment_type, vpn_key_id,
+             amount_cents, amount_stars, period_days, status,
+             paid_at, fulfilled_at, referral_paid_at, user_notified_at, created_at)
+            VALUES (?, ?, 'pending', 'balance', ?, ?, 0, ?, 'paid',
+                    CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
             """,
-            (order_id, bal),
+            (user_id, tariff_id, vpn_key_id, int(amount_cents), int(period_days)),
         )
-        if cursor.rowcount > 0:
-            return bal
-        return 0
+        payment_id = cursor.lastrowid
+        order_id = "00" + _int_to_base62(payment_id)
+        conn.execute("UPDATE payments SET order_id = ? WHERE id = ?", (order_id, payment_id))
+        logger.info(f"Записан ордер автопродления: {order_id} (key={vpn_key_id}, {amount_cents} коп)")
+        return order_id
+
+
+def get_pending_orders_for_polling(max_age_hours: int = 3, limit: int = 30) -> List[Dict[str, Any]]:
+    """
+    Возвращает свежие pending-ордера внешних провайдеров, по которым выставлен инвойс,
+    для фонового опроса статуса (fallback если webhook не дошёл).
+    """
+    with get_db() as conn:
+        cursor = conn.execute(
+            """
+            SELECT *
+            FROM payments
+            WHERE status = 'pending'
+              AND (
+                  created_at IS NULL
+                  OR datetime(created_at) >= datetime('now', ?)
+              )
+              AND (
+                  (payment_type = 'yookassa_qr' AND yookassa_payment_id IS NOT NULL AND yookassa_payment_id != '')
+                  OR (payment_type = 'wata' AND wata_link_id IS NOT NULL AND wata_link_id != '')
+                  OR (payment_type = 'platega' AND platega_transaction_id IS NOT NULL AND platega_transaction_id != '')
+                  OR (payment_type = 'cardlink' AND cardlink_bill_id IS NOT NULL AND cardlink_bill_id != '')
+                  OR (payment_type IN ('cryptobot', 'heleket') AND provider_invoice_id IS NOT NULL AND provider_invoice_id != '' AND provider_invoice_id != 'reserved')
+              )
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (f"-{int(max_age_hours)} hours", int(limit)),
+        )
+        return [dict(r) for r in cursor.fetchall()]
+
+
+def cleanup_stale_pending_orders(hold_ttl_minutes: int = 120, delete_age_hours: int = 24) -> Tuple[int, int]:
+    """
+    1) Освобождает удержанные резервы (balance_reserved / discount_reserved) по зависшим
+       pending-ордерам старше hold_ttl_minutes, переводя их в 'canceled'.
+    2) Удаляет пустые брошенные pending-ордера без внешних инвойсов и резервов старше delete_age_hours.
+    """
+    conn = get_connection()
+    released = 0
+    deleted = 0
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        stale_holds = conn.execute(
+            """
+            SELECT id, user_id, order_id,
+                   COALESCE(balance_reserved, 0) AS balance_reserved,
+                   COALESCE(discount_reserved, 0) AS discount_reserved
+            FROM payments
+            WHERE status = 'pending'
+              AND created_at IS NOT NULL
+              AND datetime(created_at) < datetime('now', ?)
+              AND (COALESCE(balance_reserved, 0) > 0 OR COALESCE(discount_reserved, 0) > 0)
+            """,
+            (f"-{int(hold_ttl_minutes)} minutes",),
+        ).fetchall()
+        for r in stale_holds:
+            cur = conn.execute(
+                """
+                UPDATE payments
+                SET status = 'canceled', balance_to_deduct = 0, balance_reserved = 0, discount_reserved = 0
+                WHERE id = ? AND status = 'pending'
+                """,
+                (r['id'],),
+            )
+            if cur.rowcount > 0:
+                bal_res = int(r['balance_reserved'] or 0)
+                disc_res = int(r['discount_reserved'] or 0)
+                if bal_res > 0:
+                    conn.execute(
+                        "UPDATE users SET personal_balance = COALESCE(personal_balance, 0) + ? WHERE id = ?",
+                        (bal_res, r['user_id']),
+                    )
+                if disc_res > 0:
+                    conn.execute(
+                        "UPDATE users SET next_discount_percent = MAX(COALESCE(next_discount_percent, 0), ?) WHERE id = ?",
+                        (disc_res, r['user_id']),
+                    )
+                released += 1
+
+        del_cur = conn.execute(
+            """
+            DELETE FROM payments
+            WHERE status = 'pending'
+              AND created_at IS NOT NULL
+              AND datetime(created_at) < datetime('now', ?)
+              AND COALESCE(balance_reserved, 0) = 0
+              AND COALESCE(discount_reserved, 0) = 0
+              AND yookassa_payment_id IS NULL
+              AND wata_link_id IS NULL
+              AND platega_transaction_id IS NULL
+              AND cardlink_bill_id IS NULL
+              AND (provider_invoice_id IS NULL OR provider_invoice_id = '')
+            """,
+            (f"-{int(delete_age_hours)} hours",),
+        )
+        deleted = del_cur.rowcount
+        conn.commit()
+        if released or deleted:
+            logger.info(f"Очистка pending-ордеров: освобождено резервов={released}, удалено пустых={deleted}")
+        return released, deleted
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def has_recent_balance_payment(user_id: int, tariff_id: int, vpn_key_id: Optional[int], seconds: int = 20) -> bool:
@@ -966,8 +1279,8 @@ def create_pending_topup_order(user_id: int, amount_cents: int, payment_type: st
         cursor = conn.execute("""
             INSERT INTO payments
             (user_id, tariff_id, order_id, payment_type, vpn_key_id,
-             amount_cents, amount_stars, period_days, status, paid_at, purpose)
-            VALUES (?, NULL, 'pending', ?, NULL, ?, 0, NULL, 'pending', NULL, 'topup')
+             amount_cents, amount_stars, period_days, status, paid_at, purpose, created_at)
+            VALUES (?, NULL, 'pending', ?, NULL, ?, 0, NULL, 'pending', NULL, 'topup', CURRENT_TIMESTAMP)
         """, (user_id, payment_type, amount_cents))
         payment_id = cursor.lastrowid
         order_id = "00" + _int_to_base62(payment_id)
@@ -979,12 +1292,6 @@ def create_pending_topup_order(user_id: int, amount_cents: int, payment_type: st
 def is_order_already_paid(order_id: str) -> bool:
     """
     Проверяет, был ли ордер уже оплачен.
-    
-    Args:
-        order_id: ID ордера
-    
-    Returns:
-        True если статус = 'paid'
     """
     with get_db() as conn:
         cursor = conn.execute(
@@ -992,7 +1299,18 @@ def is_order_already_paid(order_id: str) -> bool:
             (order_id,)
         )
         row = cursor.fetchone()
-        return row and row['status'] == 'paid'
+        return bool(row and row['status'] == 'paid')
+
+
+def is_order_fulfilled(order_id: str) -> bool:
+    """Проверяет, завершена ли фактическая выдача (status='paid' и fulfilled_at IS NOT NULL)."""
+    with get_db() as conn:
+        cursor = conn.execute(
+            "SELECT status, fulfilled_at FROM payments WHERE order_id = ?",
+            (order_id,),
+        )
+        row = cursor.fetchone()
+        return bool(row and row['status'] == 'paid' and row['fulfilled_at'] is not None)
 
 def get_key_payments_history(key_id: int) -> List[Dict[str, Any]]:
     """
