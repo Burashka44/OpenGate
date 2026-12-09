@@ -69,10 +69,10 @@ panels reconciled with the database.
 OpenGate works with the **3x-UI / LucX** family in **subscription** mode (one subscription link
 covering all server protocols) as well as single-key mode:
 
-| Panel | Why pick it |
-| :--- | :--- |
-| **3x-UI 2.x / 3.x** (`panel_type=xui`) | Auto-detects 2.x (inbound API) and 3.x (client-centric API + CSRF/Bearer): VLESS, Reality, VMess, Trojan, Shadowsocks, Hysteria2 |
-| **LucX** (`panel_type=lucx`) | **Recommended.** Same bot flow, while one subscription carries fallback protocols next to Xray: **mieru** (`mierus://`), AmneziaWG, NaiveProxy and more |
+| Panel | Author / Repository | Why pick it |
+| :--- | :--- | :--- |
+| **3x-UI 2.x / 3.x** (`panel_type=xui`) | [MHSanaei/3x-ui](https://github.com/MHSanaei/3x-ui) | Auto-detects 2.x (inbound API) and 3.x (client-centric API + CSRF/Bearer): VLESS, Reality, VMess, Trojan, Shadowsocks, Hysteria2 |
+| **LucX** (`panel_type=lucx`) | [AlexeyLCP/lucx-ui](https://github.com/AlexeyLCP/lucx-ui) | **Recommended.** Same bot flow, while one subscription carries fallback protocols next to Xray: **mieru** (`mierus://`), AmneziaWG, NaiveProxy and more |
 
 > [!NOTE]
 > Other panels (Marzban, etc.) are not supported. Two-factor authentication (2FA) on the 3x-UI
@@ -133,8 +133,8 @@ docker compose up -d --build
 docker compose logs -f
 ```
 
-Database, logs and backups persist in `./database`, `./logs` and `./backup`. The entrypoint fixes
-volume ownership for the `opengate` user automatically on startup.
+Database, logs and backups persist in `./data`, `./logs` and `./backup` (isolating SQLite data from `/app/database` code). The entrypoint fixes
+volume ownership (`0600`/`0700`) for the `opengate` user automatically on startup.
 
 ### Next steps
 
@@ -153,12 +153,12 @@ volume ownership for the `opengate` user automatically on startup.
 ## Reliability & Security
 
 ```
-Telegram ──> aiogram 3 (polling) ──> SQLite (WAL, auto-migrations v38)
+Telegram ──> aiogram 3 (polling) ──> SQLite (WAL, auto-migrations v39)
                   │                        │
-                  │                        └─> keys, payments, promos, referrals
-                  ├─> payment APIs ──> amount check & idempotent fulfillment
-                  ├─> VPN panel (3x-UI 2.x/3.x / LucX) + circuit breaker
-                  └─> aiohttp: /sub/{token}, webhooks, /healthz
+                  │                        └─> keys, payments, holds, promos, referrals
+                  ├─> payment APIs ──> background poller, amount check & idempotent fulfillment
+                  ├─> VPN panel (3x-UI 2.x/3.x / LucX) + circuit breaker + sync queue
+                  └─> aiohttp: /sub/{token}, signed /qr, webhooks, /healthz
 ```
 
 Built-in production safeguards:
@@ -218,10 +218,9 @@ For persistent dialog state across restarts, point `redis_fsm_url` to a Redis in
 ### Pre-deploy verification
 
 ```bash
-python verify_audit.py         # DB schema, imports, webhooks, circuit breaker
-python verify_audit_deep.py    # discounts, orders, idempotency
-python tools/verify_payments.py
-python -m pytest tests -q      # panel mocks
+python -m pytest tests -v       # isolated temp-DB audit suite
+python tools/verify_payments.py # static & import checks for payments
+python -m compileall -q bot database web main.py
 ```
 
 ## Documentation
@@ -231,6 +230,15 @@ python -m pytest tests -q      # panel mocks
 | **[ADMIN_GUIDE.md](ADMIN_GUIDE.md)** | Manual install, admin panel, backups, sync, editable texts |
 | **[INTEGRATIONS.md](INTEGRATIONS.md)** | Payment & external services, `settings` keys, first-run checklist |
 | **[SMOKE_CHECKLIST.md](SMOKE_CHECKLIST.md)** | Production smoke checklist |
+
+---
+
+## Credits
+
+OpenGate builds upon great open-source VPN control panels:
+
+- **[3x-ui](https://github.com/MHSanaei/3x-ui)** by [@MHSanaei](https://github.com/MHSanaei) — the upstream Xray control panel.
+- **[LucX-UI](https://github.com/AlexeyLCP/lucx-ui)** by [@AlexeyLCP](https://github.com/AlexeyLCP) — the extended 3x-ui fork with AmneziaWG, mieru, NaiveProxy, and unified subscriptions.
 
 ---
 
